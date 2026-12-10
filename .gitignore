@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Packaging / build artifacts
+build/
+dist/
+*.spec
+
+# Local secrets & user config (never commit real tenant/client IDs or tokens)
+config.toml
+*.bin
+*.log
+runtime.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

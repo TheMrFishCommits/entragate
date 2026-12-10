@@ -1,0 +1,287 @@
+"""Microsoft Entra ID authentication via MSAL Python + Windows DPAPI encrypted token cache."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import sys
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+import msal
+
+from entragate.config import AzureADConfig
+from entragate.dpapi import DPAPIError, protect_bytes, unprotect_bytes
+
+logger = logging.getLogger(__name__)
+
+
+class AuthenticationError(RuntimeError):
+    """Raised when an Entra ID JWT cannot be acquired."""
+
+
+@dataclass(frozen=True)
+class AuthStatus:
+    authenticated: bool
+    username: str | None = None
+    tenant_id: str | None = None
+    expires_at: float | None = None
+    cache_path: str | None = None
+
+
+class TokenProvider(Protocol):
+    """Protocol implemented by EntraTokenProvider (and test doubles)."""
+
+    async def get_access_token(self, *, force_refresh: bool = False) -> str: ...
+    async def login_interactive(self, *, force_prompt: bool = False) -> AuthStatus: ...
+    def logout(self) -> None: ...
+    def get_status(self) -> AuthStatus: ...
+
+
+class DPAPITokenCacheStore:
+    """Persists MSAL's SerializableTokenCache encrypted with current-user Windows DPAPI."""
+
+    def __init__(self, cache_path: Path, *, entropy: bytes | None = None) -> None:
+        self.cache_path = cache_path
+        self._entropy = entropy
+
+    def load_into(self, cache: msal.SerializableTokenCache) -> None:
+        if not self.cache_path.exists():
+            return
+        try:
+            raw = self.cache_path.read_bytes()
+            if not raw:
+                return
+            if sys.platform == "win32":
+                plaintext = unprotect_bytes(raw, entropy=self._entropy)
+            else:
+                plaintext = raw
+            cache.deserialize(plaintext.decode("utf-8"))
+        except (DPAPIError, UnicodeDecodeError, ValueError) as exc:
+            logger.warning(
+                "Could not decrypt/parse existing token cache at %s (%s); starting fresh.",
+                self.cache_path,
+                exc,
+            )
+
+    def save_from(self, cache: msal.SerializableTokenCache) -> None:
+        if not cache.has_state_changed:
+            return
+        self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = cache.serialize().encode("utf-8")
+        if sys.platform == "win32":
+            data = protect_bytes(
+                payload,
+                entropy=self._entropy,
+                description="entragate MSAL token cache",
+            )
+        else:
+            data = payload
+
+        tmp_path = self.cache_path.with_suffix(self.cache_path.suffix + ".tmp")
+        tmp_path.write_bytes(data)
+        os.replace(tmp_path, self.cache_path)
+
+    def clear(self) -> None:
+        try:
+            self.cache_path.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Failed to delete token cache %s: %s", self.cache_path, exc)
+
+
+class EntraTokenProvider:
+    """Thread-safe, singleflight MSAL token manager backed by per-user DPAPI storage."""
+
+    def __init__(
+        self,
+        config: AzureADConfig,
+        *,
+        on_device_code_message: Callable[[str], None] | None = None,
+    ) -> None:
+        self.config = config
+        self._on_device_code_message = on_device_code_message or self._default_device_code_cb
+        self._lock = threading.Lock()
+        self._cache = msal.SerializableTokenCache()
+        # Bind DPAPI entropy to client_id + tenant_id so caches don't cross app registrations
+        entropy = f"entragate:{config.tenant_id}:{config.client_id}".encode()
+        self._store = DPAPITokenCacheStore(config.resolved_token_cache_path, entropy=entropy)
+        self._store.load_into(self._cache)
+        self._last_expires_at: float | None = None
+        self._app: msal.PublicClientApplication | None = None
+
+    def _ensure_app(self) -> msal.PublicClientApplication:
+        if self._app is None:
+            self._app = self._build_msal_app()
+        return self._app
+
+    def _build_msal_app(self) -> msal.PublicClientApplication:
+        kwargs: dict[str, Any] = {
+            "client_id": self.config.client_id,
+            "authority": self.config.authority,
+            "token_cache": self._cache,
+        }
+        if self.config.auth_mode == "broker" and sys.platform == "win32":
+            try:
+                app = msal.PublicClientApplication(
+                    **kwargs,
+                    enable_broker_on_windows=True,
+                )
+                logger.info("MSAL Windows WAM broker enabled.")
+                return app
+            except Exception as exc:
+                logger.warning(
+                    "Windows WAM broker requested but unavailable (%s); falling back to browser PKCE.",
+                    exc,
+                )
+        return msal.PublicClientApplication(**kwargs)
+
+    @staticmethod
+    def _default_device_code_cb(message: str) -> None:
+        logger.warning("Microsoft Device Code Sign-In:\n%s", message)
+        print(f"\n{message}\n", flush=True)
+
+    def _select_account(self) -> dict[str, Any] | None:
+        app = self._ensure_app()
+        accounts = app.get_accounts(username=self.config.login_hint)
+        if accounts:
+            return accounts[0]
+        if self.config.login_hint:
+            # Fallback to any cached account if hint didn't match exactly
+            all_accounts = app.get_accounts()
+            return all_accounts[0] if all_accounts else None
+        return None
+
+    def _select_cached_account_offline(self) -> dict[str, Any] | None:
+        """Inspect MSAL token cache accounts without triggering OIDC discovery over the network."""
+        accounts = self._cache.find(msal.TokenCache.CredentialType.ACCOUNT)
+        if not accounts:
+            return None
+        if self.config.login_hint:
+            hint_lower = self.config.login_hint.lower()
+            for acc in accounts:
+                if str(acc.get("username", "")).lower() == hint_lower:
+                    return acc
+        return accounts[0]
+
+    def _record_result(self, result: dict[str, Any]) -> str:
+        self._store.save_from(self._cache)
+        token = result.get("access_token")
+        if not token:
+            err = result.get("error", "unknown_error")
+            desc = result.get("error_description") or str(result)
+            raise AuthenticationError(f"Entra ID authentication failed ({err}): {desc}")
+
+        expires_in = result.get("expires_in")
+        if isinstance(expires_in, (int, float)):
+            self._last_expires_at = time.time() + float(expires_in)
+        return str(token)
+
+    def _acquire_silent_locked(self, *, force_refresh: bool = False) -> str | None:
+        account = self._select_account()
+        if not account:
+            return None
+        app = self._ensure_app()
+        result = app.acquire_token_silent(
+            list(self.config.scopes),
+            account=account,
+            force_refresh=force_refresh,
+        )
+        if result and "access_token" in result:
+            return self._record_result(result)
+        return None
+
+    def _acquire_interactive_locked(self, *, force_prompt: bool = False) -> str:
+        app = self._ensure_app()
+        scopes = list(self.config.scopes)
+        if self.config.auth_mode == "device_code":
+            flow = app.initiate_device_flow(scopes=scopes)
+            if "user_code" not in flow:
+                raise AuthenticationError(
+                    f"Failed to initiate Microsoft device code flow: {flow.get('error_description', flow)}"
+                )
+            self._on_device_code_message(flow["message"])
+            result = app.acquire_token_by_device_flow(flow)
+            return self._record_result(result)
+
+        kwargs: dict[str, Any] = {
+            "scopes": scopes,
+            "timeout": self.config.login_timeout_seconds,
+        }
+        if self.config.login_hint:
+            kwargs["login_hint"] = self.config.login_hint
+        if force_prompt:
+            kwargs["prompt"] = "select_account"
+        if self.config.auth_mode == "broker" and sys.platform == "win32":
+            kwargs["parent_window_handle"] = msal.application.PublicClientApplication.CONSOLE_WINDOW_HANDLE
+
+        logger.info("Launching interactive Microsoft Entra ID login in user session...")
+        result = app.acquire_token_interactive(**kwargs)
+        return self._record_result(result)
+
+    def get_access_token_sync(self, *, force_refresh: bool = False) -> str:
+        """Synchronously get a valid Entra ID JWT, refreshing or logging in with singleflight locking."""
+        with self._lock:
+            token = self._acquire_silent_locked(force_refresh=force_refresh)
+            if token:
+                return token
+
+            if not self.config.auto_interactive_login:
+                raise AuthenticationError(
+                    "No cached Microsoft Entra ID session. Run `entragate login` first."
+                )
+
+            return self._acquire_interactive_locked(force_prompt=False)
+
+    def login_interactive_sync(self, *, force_prompt: bool = False) -> AuthStatus:
+        with self._lock:
+            if not force_prompt:
+                token = self._acquire_silent_locked(force_refresh=False)
+                if token:
+                    return self._status_locked()
+            self._acquire_interactive_locked(force_prompt=force_prompt)
+            return self._status_locked()
+
+    async def get_access_token(self, *, force_refresh: bool = False) -> str:
+        return await asyncio.to_thread(
+            self.get_access_token_sync, force_refresh=force_refresh
+        )
+
+    async def login_interactive(self, *, force_prompt: bool = False) -> AuthStatus:
+        return await asyncio.to_thread(
+            self.login_interactive_sync, force_prompt=force_prompt
+        )
+
+    def logout(self) -> None:
+        with self._lock:
+            if self._app is not None:
+                for account in list(self._app.get_accounts()):
+                    self._app.remove_account(account)
+            self._cache = msal.SerializableTokenCache()
+            self._app = None
+            self._last_expires_at = None
+            self._store.clear()
+            logger.info("Cleared per-user Microsoft Entra ID token cache.")
+
+    def _status_locked(self) -> AuthStatus:
+        account = self._select_cached_account_offline()
+        if not account:
+            return AuthStatus(
+                authenticated=False,
+                cache_path=str(self.config.resolved_token_cache_path),
+            )
+        return AuthStatus(
+            authenticated=True,
+            username=account.get("username"),
+            tenant_id=account.get("realm") or self.config.tenant_id,
+            expires_at=self._last_expires_at,
+            cache_path=str(self.config.resolved_token_cache_path),
+        )
+
+    def get_status(self) -> AuthStatus:
+        with self._lock:
+            return self._status_locked()

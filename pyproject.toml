@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "entragate"
+version = "0.1.0"
+description = "Per-user Windows Terminal Server local proxy for Azure AI Gateway with Entra ID JWT injection and TCP peer-SID isolation"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "aiohttp>=3.10,<4",
+    "msal>=1.31,<2",
+    "truststore>=0.9",
+]
+
+[project.optional-dependencies]
+broker = [
+    "msal[broker]>=1.31,<2",
+]
+dev = [
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+]
+scan = [
+    "bandit>=1.7",
+    "mypy>=1.11",
+    "pip-audit>=2.7",
+    "ruff>=0.6",
+]
+build = [
+    "pyinstaller>=6.10",
+]
+
+[project.scripts]
+entragate = "entragate.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "S", "UP", "SIM", "I", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+"**/tests/**" = ["S101", "S105", "S106", "S603"]

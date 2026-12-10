@@ -1,0 +1,102 @@
+# Copy to:
+#   - %LOCALAPPDATA%\entragate\config.toml   (per-user override), OR
+#   - C:\ProgramData\entragate\config.toml   (shared across all Terminal Server users — no secrets stored here!)
+
+[azure_ad]
+# Your Microsoft Entra ID Tenant ID (GUID) or "organizations"
+tenant_id = "00000000-0000-0000-0000-000000000000"
+
+# Entra ID App Registration (Public Client with Mobile & Desktop redirect URI: http://localhost)
+client_id = "11111111-1111-1111-1111-111111111111"
+
+# Scope/audience expected by your Azure AI Gateway (APIM validate-azure-ad-token / validate-jwt policy)
+# Examples:
+#   ["api://<apim-or-gateway-app-id>/.default"]
+#   ["api://<apim-or-gateway-app-id>/ai.invoke"]
+#   ["https://cognitiveservices.azure.com/.default"]
+scopes = ["api://22222222-2222-2222-2222-222222222222/.default"]
+
+# Login mode:
+#   "interactive" -> system browser OAuth2 PKCE login (recommended default)
+#   "broker"      -> Windows WAM silent SSO (requires `pip install .[broker]`; falls back to interactive)
+#   "device_code" -> print a sign-in code for headless/restricted browsers
+auth_mode = "interactive"
+
+# Automatically open Microsoft login on first harness request if not signed in yet
+auto_interactive_login = true
+login_timeout_seconds = 180
+
+# Optional: pre-fill the user's UPN/email on the Microsoft login screen
+# login_hint = "alice@contoso.com"
+
+
+[gateway]
+# Your Azure API Management (AI Gateway) base URL
+upstream_base_url = "https://your-apim-name.azure-api.net"
+
+# Header where Azure AI Gateway expects the Microsoft Entra ID JWT
+jwt_header = "Authorization"
+jwt_prefix = "Bearer "
+
+# Headers where Azure AI Gateway expects the remapped harness API key.
+# Sending both works for standard APIM subscriptions AND Azure OpenAI API-key policies.
+# Trim to ["Ocp-Apim-Subscription-Key"] or ["api-key"] if your APIM policy prefers one.
+upstream_api_key_headers = ["Ocp-Apim-Subscription-Key", "api-key"]
+
+# Priority order for extracting the API key sent by any AI harness
+incoming_api_key_headers = [
+    "Ocp-Apim-Subscription-Key",
+    "api-key",
+    "x-api-key",
+    "x-goog-api-key",
+    "Authorization",
+]
+
+# Also extract & strip API keys passed in query strings (e.g. Gemini ?key=...)
+incoming_api_key_query_params = ["subscription-key", "api-key", "key"]
+
+# Reject requests with 401 if the harness did not supply any API key
+require_api_key = true
+
+# Streaming read timeout in seconds (keep generous for long reasoning models)
+timeout_seconds = 600
+
+# TLS verification & corporate root CA support
+ssl_verify = true
+use_system_truststore = true   # Uses Windows cert store automatically if `truststore` is installed
+# ssl_ca_bundle = "C:\\ProgramData\\corp-certs\\root-ca.pem"
+trust_env_proxy = true         # Respects HTTPS_PROXY / NO_PROXY
+
+# Optional path-prefix routing so multiple harness protocols share one per-user proxy:
+# [gateway.routes]
+# "/openai" = "https://your-apim-name.azure-api.net/openai"
+# "/anthropic" = "https://your-apim-name.azure-api.net/anthropic"
+
+
+[server]
+# MUST remain 127.0.0.1 for Windows kernel TCP peer-SID verification
+host = "127.0.0.1"
+
+# 0 = deterministic per-user port derived from Windows SID within [port_min..port_max]
+port = 0
+port_min = 41000
+port_max = 49999
+
+# Set true to also require the connecting process to be in the exact same RDS Session ID
+# (by default, matching Windows User SID is enforced, blocking all other Terminal Server users)
+strict_session_id = false
+
+# Automatically write per-user env vars into HKCU\Environment (no admin needed)
+publish_hkcu_env = true
+
+[server.env_exports]
+ENTRAGATE_URL = "{url}"
+# Uncomment whichever harnesses you want auto-pointed at this user's proxy:
+# OPENAI_BASE_URL = "{url}/openai/v1"
+# ANTHROPIC_BASE_URL = "{url}/anthropic"
+# AZURE_OPENAI_ENDPOINT = "{url}"
+
+
+[logging]
+level = "INFO"
+# Defaults to %LOCALAPPDATA%\entragate\proxy.log
