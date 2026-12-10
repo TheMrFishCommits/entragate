@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import tomllib
@@ -10,7 +11,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from entragate.win_env import get_app_data_dir
+from entragate.win_acl import admin_control_problem
+from entragate.win_env import DEFAULT_PORT_MAX, DEFAULT_PORT_MIN, get_app_data_dir
+
+logger = logging.getLogger(__name__)
+
+LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
 
 DEFAULT_INCOMING_API_KEY_HEADERS = (
     "Ocp-Apim-Subscription-Key",
@@ -77,9 +83,11 @@ class GatewayConfig:
 class ServerConfig:
     host: str = "127.0.0.1"
     port: int = 0  # 0 => deterministic per-user port from Windows SID
-    port_min: int = 41000
-    port_max: int = 49999
+    port_min: int = DEFAULT_PORT_MIN
+    port_max: int = DEFAULT_PORT_MAX
     strict_session_id: bool = False
+    # Extra browser/webview Origin values allowed to call the proxy (see proxy._origin_allowed)
+    allowed_origins: tuple[str, ...] = ()
     publish_hkcu_env: bool = True
     env_exports: dict[str, str] = field(
         default_factory=lambda: {"ENTRAGATE_URL": "{url}"}
@@ -107,9 +115,39 @@ class ProxyConfig:
     source_path: Path | None = None
 
 
+def machine_config_path() -> Path | None:
+    """Location of the optional machine-wide config (``%PROGRAMDATA%\\entragate\\config.toml``)."""
+    program_data = os.environ.get("PROGRAMDATA")
+    if not program_data:
+        return None
+    return Path(program_data) / "entragate" / "config.toml"
+
+
+def _machine_config_problem(path: Path) -> str | None:
+    """Why the machine-wide config must not be trusted (None when it is admin-controlled)."""
+    return admin_control_problem(path)
+
+
+def untrusted_machine_config() -> tuple[Path, str] | None:
+    """Return ``(path, reason)`` if a machine-wide config exists but is being ignored."""
+    path = machine_config_path()
+    if path is None or not path.exists():
+        return None
+    problem = _machine_config_problem(path)
+    return (path, problem) if problem else None
+
+
 def discover_config_path(explicit_path: str | Path | None = None) -> Path:
-    """Resolve config file using Terminal-Server-friendly precedence."""
-    candidates: list[Path] = []
+    """Resolve the config file.
+
+    Precedence: ``--config`` -> ``ENTRAGATE_CONFIG`` -> ``%LOCALAPPDATA%\\entragate`` ->
+    ``%PROGRAMDATA%\\entragate`` (only if admin-controlled) -> folder of the frozen exe.
+
+    The config decides where the user's Entra ID token and API key are sent, so it is only
+    ever read from places the current user or an administrator controls. The machine-wide
+    file is skipped unless its NTFS owner and DACL show that standard users cannot modify
+    or replace it, and the current working directory is never searched.
+    """
     if explicit_path:
         p = Path(explicit_path).expanduser()
         if not p.exists():
@@ -123,29 +161,61 @@ def discover_config_path(explicit_path: str | Path | None = None) -> Path:
             raise ConfigError(f"ENTRAGATE_CONFIG points to missing file: {p}")
         return p
 
-    candidates.append(get_app_data_dir() / "config.toml")
-    program_data = os.environ.get("PROGRAMDATA")
-    if program_data:
-        candidates.append(Path(program_data) / "entragate" / "config.toml")
+    candidates: list[Path] = [get_app_data_dir() / "config.toml"]
+    machine_path = machine_config_path()
+    if machine_path is not None:
+        candidates.append(machine_path)
     if getattr(sys, "frozen", False):
         candidates.append(Path(sys.executable).resolve().parent / "config.toml")
-    candidates.append(Path.cwd() / "config.toml")
 
+    skipped: list[str] = []
     for candidate in candidates:
-        if candidate.exists():
-            return candidate
+        if not candidate.exists():
+            continue
+        if candidate == machine_path:
+            problem = _machine_config_problem(candidate)
+            if problem:
+                logger.warning(
+                    "Ignoring machine-wide config %s because it is not administrator-controlled (%s).",
+                    candidate,
+                    problem,
+                )
+                skipped.append(f"{candidate} (ignored: {problem})")
+                continue
+        return candidate
 
     searched = "\n  - ".join(str(c) for c in candidates)
-    raise ConfigError(
-        "No config.toml found. Pass --config or create one at:\n  - " + searched
-    )
+    message = "No config.toml found. Pass --config or create one at:\n  - " + searched
+    if skipped:
+        message += "\nIgnored as not administrator-controlled:\n  - " + "\n  - ".join(skipped)
+    raise ConfigError(message)
 
 
-def _validate_http_url(url: str, field_name: str) -> str:
+def _validate_upstream_url(url: str, field_name: str) -> str:
+    """Require https:// for upstreams. Plain http:// is accepted only for loopback targets
+    (local development and tests), because the request carries the user's Entra ID token.
+    """
     cleaned = url.strip().rstrip("/")
-    parsed = urlparse(cleaned)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        raise ConfigError(f"{field_name} must be a valid http(s) URL, got: {url!r}")
+    try:
+        parsed = urlparse(cleaned)
+        _port = parsed.port  # raises ValueError for a non-numeric or out-of-range port
+        valid = (
+            parsed.scheme in ("http", "https")
+            and bool(parsed.netloc)
+            and bool(parsed.hostname)
+            and not any(ch.isspace() or ord(ch) < 0x20 for ch in cleaned)
+        )
+    except ValueError:
+        valid = False
+    if not valid or parsed.hostname is None:
+        raise ConfigError(f"{field_name} must be a valid https URL, got: {url!r}")
+    if parsed.scheme == "http" and parsed.hostname.lower() not in LOOPBACK_HOSTNAMES:
+        raise ConfigError(
+            f"{field_name} must use https:// (plain http:// would send the Entra ID token "
+            f"and API key unencrypted), got: {url!r}"
+        )
+    if parsed.username or parsed.password:
+        raise ConfigError(f"{field_name} must not contain embedded credentials")
     return cleaned
 
 
@@ -197,7 +267,7 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path | None = None) -
     upstream_base_raw = str(gw_raw.get("upstream_base_url", "")).strip()
     if not upstream_base_raw:
         raise ConfigError("gateway.upstream_base_url is required")
-    upstream_base_url = _validate_http_url(upstream_base_raw, "gateway.upstream_base_url")
+    upstream_base_url = _validate_upstream_url(upstream_base_raw, "gateway.upstream_base_url")
 
     routes_raw = gw_raw.get("routes") or {}
     routes: dict[str, str] = {}
@@ -205,7 +275,7 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path | None = None) -
         norm_prefix = "/" + str(prefix).strip().strip("/")
         if norm_prefix == "/":
             raise ConfigError("gateway.routes cannot use '/' (use gateway.upstream_base_url instead)")
-        routes[norm_prefix] = _validate_http_url(str(target), f"gateway.routes[{prefix!r}]")
+        routes[norm_prefix] = _validate_upstream_url(str(target), f"gateway.routes[{prefix!r}]")
 
     upstream_api_key_headers = tuple(
         str(h).strip()
@@ -260,8 +330,8 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path | None = None) -
         )
 
     port = int(srv_raw.get("port", 0))
-    port_min = int(srv_raw.get("port_min", 41000))
-    port_max = int(srv_raw.get("port_max", 49999))
+    port_min = int(srv_raw.get("port_min", DEFAULT_PORT_MIN))
+    port_max = int(srv_raw.get("port_max", DEFAULT_PORT_MAX))
     if port != 0 and not (1024 <= port <= 65535):
         raise ConfigError(f"server.port must be 0 or in 1024..65535, got {port}")
     if port_min < 1024 or port_max > 65535 or port_min > port_max:
@@ -273,12 +343,20 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path | None = None) -
     else:
         env_exports = {str(k).strip(): str(v) for k, v in env_exports_raw.items() if str(k).strip()}
 
+    allowed_origins_raw = srv_raw.get("allowed_origins") or []
+    if isinstance(allowed_origins_raw, str):
+        allowed_origins_raw = [allowed_origins_raw]
+    allowed_origins = tuple(
+        str(o).strip().rstrip("/").lower() for o in allowed_origins_raw if str(o).strip()
+    )
+
     server = ServerConfig(
         host=host,
         port=port,
         port_min=port_min,
         port_max=port_max,
         strict_session_id=bool(srv_raw.get("strict_session_id", False)),
+        allowed_origins=allowed_origins,
         publish_hkcu_env=bool(srv_raw.get("publish_hkcu_env", True)),
         env_exports=env_exports,
     )

@@ -21,6 +21,8 @@ sequenceDiagram
 
     User->>Setup: Double-click Setup.cmd
     Setup->>Setup: Copy EXEs + scripts to %LOCALAPPDATA%\entragate\bin\
+    Setup->>CLI: Run `entragate.exe config-path` (exit 0 = config found, 3 = none)
+    Setup->>Setup: Copy the bundled config only if none is found and the user has none
     Setup->>CLI: Run `entragate.exe login`
     CLI->>Browser: Open OAuth 2.0 Auth Code + PKCE login (http://localhost:<ephemeral>)
     User->>Browser: Sign in + MFA (or Windows SSO)
@@ -34,18 +36,24 @@ sequenceDiagram
     CLI->>CLI: Atomic write %LOCALAPPDATA%\entragate\token_cache.bin
     Setup->>CLI: Run `entragate.exe install-autostart`
     CLI->>Reg: Write HKCU\...\Run\EntraGate = "entragate-bg.exe" serve
-    Setup->>BG: Launch `entragate-bg.exe serve` (hidden, no console)
-    BG->>BG: Bind 127.0.0.1:<SHA256(Alice SID) port> (SO_EXCLUSIVEADDRUSE)
-    BG->>Reg: Set HKCU\Environment\ENTRAGATE_URL + broadcast WM_SETTINGCHANGE
+    Setup->>CLI: Run `entragate.exe start`
+    CLI->>BG: Launch `entragate-bg.exe serve` (hidden, no console)
+    BG->>DPAPI: Load or create Alice's private URL secret (url_secret.bin)
+    BG->>BG: Bind 127.0.0.1:<Alice's port> first (SO_EXCLUSIVEADDRUSE)
+    BG->>Reg: Set HKCU\Environment\ENTRAGATE_URL = http://127.0.0.1:<port>/<secret>\n+ broadcast WM_SETTINGCHANGE
+    CLI->>BG: Instance proof: nonce -> HMAC(secret, port + nonce)  (secret is not sent)
+    CLI-->>Setup: Started (exit 0), or "did not start within 30 seconds" (exit 1)
     Setup->>CLI: Run `entragate.exe status`
-    CLI-->>User: Show Proxy Running (YES), URL, and Signed-in Account
+    CLI-->>User: Show Proxy Running (YES), address, and Signed-in Account
 ```
+
+If `entragate start` fails, Setup still prints the status, then exits with code 1 and a pointer to `%LOCALAPPDATA%\entragate\proxy.log`. Setup never overwrites a config file the user already has, and it edits the user `PATH` through the raw registry value so `%VAR%` entries are kept; `Uninstall.cmd` removes only the entry Setup added. Both scripts stop leftover processes by install-folder path and never by a PID taken from `runtime.json`; `Uninstall.cmd` calls `stop`, `uninstall-autostart`, `logout` and `clear-env`.
 
 ---
 
 ## 2. Normal AI Harness Request & Live SSE Streaming Flow
 
-When Alice uses **any** AI harness (Claude Code, Codex, Cline, Roo Code, OpenCode, Aider, etc.), the harness only knows about its own normal API key and points its base URL at Alice's local proxy URL:
+When Alice uses **any** AI harness (Claude Code, Codex, Cline, Roo Code, OpenCode, Aider, etc.), the harness only knows about its own normal API key and points its base URL at Alice's local proxy URL, which includes her private URL secret:
 
 ```mermaid
 sequenceDiagram
@@ -55,13 +63,16 @@ sequenceDiagram
     participant Auth as EntraTokenProvider (MSAL + DPAPI)
     participant APIM as Azure AI Gateway (AI Gateway resource / APIM)
 
-    Harness->>Proxy: POST /openai/v1/chat/completions\nAuthorization: Bearer <APIM-API-Key>\n{"stream": true, ...}
+    Harness->>Proxy: POST /<Alice-secret>/openai/v1/chat/completions\nAuthorization: Bearer <APIM-API-Key>\n{"stream": true, ...}
 
-    Note over Proxy,Kernel: Step 1 — Kernel Peer-SID Gate (cached per live TCP socket)
+    Note over Proxy,Kernel: Step 1a — Gate 1: peer-SID check (cached per live TCP socket)
     Proxy->>Kernel: GetExtendedTcpTable(AF_INET, OWNER_PID_CONNECTIONS)
     Kernel-->>Proxy: Client socket 127.0.0.1:54321 -> :43821 owned by PID 18420
     Proxy->>Kernel: OpenProcess(18420) -> OpenProcessToken -> TokenUser SID
     Kernel-->>Proxy: SID == S-1-5-21-...-1001 (Matches Alice!)
+
+    Note over Proxy: Step 1b — Gates 2-4: Host is 127.0.0.1:43821, no web Origin,\nfirst path segment equals Alice's URL secret (constant-time)
+    Proxy->>Proxy: Strip the secret -> local path /openai/v1/chat/completions\n(raw, still percent-encoded; '.'/'..' segments rejected;\n/_proxy and /_entragate are handled locally, never forwarded)
 
     Note over Proxy: Step 2 — Fail-fast API key check (before triggering any login)
     Proxy->>Proxy: Extract key "<APIM-API-Key>" from Authorization header
@@ -70,7 +81,7 @@ sequenceDiagram
     Proxy->>Auth: get_access_token()
     Auth-->>Proxy: Valid Entra ID JWT (silent cache or refresh token)
 
-    Note over Proxy: Step 4 — Rewrite headers & resolve route
+    Note over Proxy: Step 4 — Rewrite headers & resolve route (URL secret is not forwarded)
     Proxy->>APIM: POST https://corp-apim.azure-api.net/openai/v1/chat/completions\nAuthorization: Bearer <Alice-Entra-JWT>\nOcp-Apim-Subscription-Key: <APIM-API-Key>\napi-key: <APIM-API-Key>
 
     Note over Proxy,APIM: Step 5 — Zero-buffer SSE streaming back to harness
@@ -83,11 +94,17 @@ sequenceDiagram
     Proxy-->>Harness: data: [DONE] + EOF
 ```
 
+### When the upstream fails
+
+- **Before any response headers were sent** (for example the gateway cannot be reached): the harness receives a `502` whose message names only the exception type. The detail, which can name internal hosts, is written to `proxy.log` only.
+- **After response headers were sent** (the stream breaks part-way): a `502` body would corrupt the stream, so the proxy aborts the connection. The harness sees a truncated or failed response, never a clean end.
+- **Upstream `401` about the bearer token:** the proxy forces one Entra ID token refresh and replays the request once. Forced refreshes are limited to one per 30 seconds; inside that cooldown the request is still replayed once if a newer token is already available (for example fetched by a parallel request). A `401` that is about the API key is returned unchanged.
+
 ---
 
 ## 3. Cross-User Isolation Flow (How Another Terminal Server User Is Blocked)
 
-Suppose Bob is logged into the **same Windows Terminal Server** in Session 3 and discovers (or port-scans) Alice's proxy port `127.0.0.1:43821`. Here is what happens when Bob's harness tries to connect:
+Suppose Bob is logged into the **same Windows Terminal Server** in Session 3 and discovers (or port-scans) Alice's proxy port `127.0.0.1:43821`. Bob does not have Alice's URL secret, and his connection does not belong to Alice's Windows account. Here is what happens when Bob's harness tries to connect:
 
 ```mermaid
 sequenceDiagram
@@ -115,6 +132,8 @@ sequenceDiagram
 
     Note over Auth,APIM: Alice's token cache & Azure AI Gateway are NEVER contacted
 ```
+
+The peer-SID check runs first because it is cheap, but it is **not** what the design relies on: the TCP table reports the process that created a socket, and process IDs are reused. A request that somehow got past it would still be rejected with `403 url_secret_required`, because Bob does not hold Alice's 256-bit URL secret. Requests from web pages are rejected separately (`403 invalid_host` / `403 origin_not_allowed`).
 
 ---
 
@@ -172,7 +191,7 @@ stateDiagram-v2
     AcquiringInteractive --> AuthError401: Login canceled or timed out
 
     CachedValid --> CachedValid: Request arrives & JWT valid\n(MSAL silent cache hit)
-    CachedValid --> SilentRefresh: JWT near expiry (<5m skew)\nor Upstream returned HTTP 401
+    CachedValid --> SilentRefresh: JWT near expiry (<5m skew)\nor upstream 401 about the bearer token\n(max one forced refresh per 30 s; inside the cooldown\nreplay once if a newer token already exists)
 
     SilentRefresh --> CachedValid: Refresh token succeeds\n(Save updated DPAPI cache; retry 401 once)
     SilentRefresh --> AcquiringInteractive: Refresh token expired / MFA revoked\n(auto_interactive_login=true)
@@ -184,29 +203,86 @@ stateDiagram-v2
 
 ---
 
-## 6. Deterministic Per-User Port Allocation & Environment Discovery
+## 6. Per-User Port Allocation, URL Secret & Environment Discovery
 
 To avoid manual port conflicts across dozens of concurrent Terminal Server users while keeping each user's URL stable across reboots:
 
 ```mermaid
 flowchart TD
-    Start["Proxy starts in User Session"] --> GetSID["Query current Windows User SID\n(OpenProcessToken -> TokenUser)"]
-    GetSID --> CheckFixed{"config server.port != 0?"}
-    CheckFixed -->|"Yes"| BindFixed["Bind 127.0.0.1:<port>\nwith SO_EXCLUSIVEADDRUSE"]
-    CheckFixed -->|"No (default)"| HashSID["preferred = 41000 + (SHA256(SID) % 9000)"]
-    HashSID --> TryBind["Try bind 127.0.0.1:preferred\nwith SO_EXCLUSIVEADDRUSE"]
-    TryBind -->|"Port free"| Bound["Listening on 127.0.0.1:<actual_port>"]
-    TryBind -->|"Port busy"| Scan["Scan next port in 41000..49999\n(fallback to OS ephemeral port)"] --> Bound
-    BindFixed --> Bound
+    Start["Proxy starts in User Session"] --> Secret["Load (or create) the private URL secret\n%LOCALAPPDATA%\\entragate\\url_secret.bin (DPAPI)\nserve is the only command that repairs an unreadable file"]
+    Secret --> CheckFixed{"config server.port != 0?"}
+    CheckFixed -->|"Yes"| First["first choice = configured port"]
+    CheckFixed -->|"No (default)"| Pick["first choice = port used last time,\nelse 41000 + (SHA256(SID) % 8152)"]
+    First --> Prev["runtime.json names a different port?\nAsk it for an instance proof"]
+    Pick --> Prev
+    Prev -->|"Proven own proxy"| Exit["Exit: already running"]
+    Prev -->|"No proof / same port"| TryBind["Bind 127.0.0.1:first choice\nwith SO_EXCLUSIVEADDRUSE"]
+    TryBind -->|"Bound"| Bound["Listening on 127.0.0.1:<actual_port>"]
+    TryBind -->|"Cannot bind"| Probe["Probe the holder (up to 3 attempts,\nsecret not sent): free / proven / unproven"]
+    Probe -->|"Proven own proxy"| Exit
+    Probe -->|"Nothing listening"| R1["reason: unbindable\n(secret kept)"]
+    Probe -->|"Another of my own programs"| R2["reason: own-process\n(secret kept)"]
+    Probe -->|"Other user, or cannot be identified"| R3["reason: foreign\nREPLACE the URL secret"]
+    R1 --> Fixed{"Fixed port configured?"}
+    R2 --> Fixed
+    R3 --> Fixed
+    Fixed -->|"Yes"| Fail["PortUnavailableError:\nprint the error, exit 1"]
+    Fixed -->|"No"| Scan["Bind another port in 41000..49151\nand log a warning that says why"] --> Bound
 
-    Bound --> WriteRT["Atomic write %LOCALAPPDATA%\\entragate\\runtime.json\n(url, port, pid, user_sid, routes)"]
+    Bound --> Remember["Remember the port for next time"]
+    Remember --> WriteRT["Atomic write %LOCALAPPDATA%\\entragate\\runtime.json\n(url incl. secret, port, pid, user_sid, routes)"]
     WriteRT --> PublishEnv{"publish_hkcu_env = true?"}
     PublishEnv -->|"Yes"| HKCU["Write HKCU\\Environment\\ENTRAGATE_URL\n(+ any configured env_exports)\nBroadcast WM_SETTINGCHANGE"]
     PublishEnv -->|"No"| Ready["Ready for harness traffic"]
     HKCU --> Ready
 ```
 
+The proxy binds first and investigates only if the bind fails, so there is no gap between "checked that the port is free" and "took it" in which a second copy could start. If the configured fixed port cannot be used, startup fails with an error (`entragate serve` exits with code 1) instead of moving. In the "foreign" case the URL secret is replaced even then, because the process holding the port may have received requests meant for EntraGate.
+
 ### How Harnesses Find the Right Port Automatically
 1. **New terminals / VS Code / GUI apps:** Automatically inherit `ENTRAGATE_URL` (and any optional `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` configured in `[server.env_exports]`) from `HKCU\Environment`.
-2. **Static GUI settings (e.g., Cline / Roo Code):** Because the port is deterministically hashed from the user's Windows SID, Alice gets the exact same port (`http://127.0.0.1:<her-port>`) every time she logs in.
+2. **Static GUI settings (e.g., Cline / Roo Code):** The port and the URL secret are both stable across logins, so Alice pastes her URL (`http://127.0.0.1:<her-port>/<her-secret>`, shown by `entragate env`) once. The secret changes only if she runs `entragate rotate-secret` or if the proxy found her usual port held by a process not proven to be hers (the "foreign" case above); in that case the port changes too. If the port is merely unbindable or held by another of her own programs, only the port changes and the secret is kept, but the saved URL still needs the new port from `entragate env`.
 3. **Already-open PowerShell sessions:** Users can dot-source `scripts\use-proxy.ps1` or run `entragate env --shell powershell | Invoke-Expression`.
+
+`entragate status` deliberately does not print the URL (its `--json` output has no `url` field either); `entragate env` is the one command that prints it, and `Status.cmd` runs both.
+
+---
+
+## 7. Recognising Your Own Proxy, Rotating the Secret, and Keeping It Out of Logs
+
+### Three port states
+
+The CLI and a second `serve` never send the URL secret to "whatever is listening". They send a random nonce to `/_entragate/proof` and check the answer, `HMAC-SHA256(url_secret, port + nonce)`. Only a process that holds the secret can answer, and an answer relayed from a proxy on another port does not verify. A port is always in exactly one of these states:
+
+| State | Meaning |
+|---|---|
+| Free | Nothing is listening. |
+| Proven own instance | The listener answered with a valid proof: it is this user's running proxy. |
+| Occupied, unproven | Something is listening but gave no valid proof. It may be another user's process, a program of the user's own, or the user's own proxy that is hung or still starting. |
+
+"No proof" is never treated as "nothing there". What a caller does with an unproven port depends on the command, as the start-up flow above (bind first, then investigate) and the rotation flow below show.
+
+### `entragate rotate-secret` fails closed
+
+```mermaid
+flowchart TD
+    R["entragate rotate-secret"] --> Survey["Check the port in runtime.json and the usual port\n(instance proof, up to 3 attempts each)"]
+    Survey --> Live{"Proven own proxy found?"}
+    Live -->|"Yes"| Ask["Ask that proxy to rotate\n(sent only to the proven instance)"]
+    Ask -->|"Confirmed"| Done["Rotated: the running proxy accepts only the new URL"]
+    Ask -->|"Not confirmed"| Unsure["Exit 1: not certain which URL it accepts.\nRun entragate restart, then retry"]
+    Live -->|"No"| Unproven{"A port is occupied but unproven,\nand not known to belong to another user?"}
+    Unproven -->|"No"| Replace["Replace the stored secret.\nThe new URL is used the next time the proxy starts"]
+    Unproven -->|"Yes, no --force"| Refuse["Exit 1: the secret was NOT changed.\nStop that process (or run entragate stop) and retry"]
+    Unproven -->|"Yes, with --force"| Replace
+```
+
+The refusal exists because a proxy of the user's own that could not answer in time would otherwise keep accepting the old URL while the stored secret changed underneath it. A listener that is known to belong to another Windows user does not block the rotation. If the stored secret file itself cannot be read, nothing can be proven, so the command refuses in the same way unless `--force` is given, and `--force` then replaces the file.
+
+### Secret file handling
+
+The secret file is created atomically, so two processes starting at once end up with the same secret. If the file exists but cannot be read (damaged, or written under another account), ordinary commands such as `status`, `env` and `start` stop with an error rather than silently replace it; only `serve` repairs it, and logs a warning that the old URL no longer works.
+
+### Log protection
+
+Every log handler replaces the URL secret (current and retired values) with `<url-secret>`, including inside tracebacks. aiohttp rejects some malformed requests before EntraGate's own code runs and would log the raw request line; that record is reduced to one line that names only the error type. `proxy.log` should therefore never contain the secret. Blocked requests are logged without their path, and normal request lines show the path after the secret was removed, without the query string.

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote_plus, urlencode, urlsplit, urlunsplit
 
 from entragate.config import GatewayConfig
 
@@ -22,6 +22,15 @@ HOP_BY_HOP_HEADERS = frozenset(
         "upgrade",
     }
 )
+
+
+# Characters left untouched when normalising an already percent-encoded path: unreserved,
+# sub-delims, ":" / "@", the segment separator, and "%" so existing escapes are preserved.
+# Everything else ("?", "#", spaces, control and non-ASCII characters) is escaped, so a
+# path can never spill into the query or fragment of the upstream URL.
+# As above for a query string: keep separators and existing escapes, escape only what is illegal.
+_ENCODED_QUERY_SAFE = "/%:@!$&'()*+,;=-._~?"
+_ENCODED_PATH_SAFE = "/%:@!$&'()*+,;=-._~"
 
 
 @dataclass(frozen=True)
@@ -99,12 +108,36 @@ def _filter_query_params(
     return [(k, v) for k, v in query_items if k.lower() not in strip_set]
 
 
+def strip_query_params_raw(raw_query: str, strip_params: Iterable[str]) -> str:
+    """Remove the named parameters from a raw query string, leaving every other byte as sent.
+
+    Parsing and re-encoding the whole query would silently rewrite it (``%20`` vs ``+``,
+    ``a`` vs ``a=``, escaping of ``:`` ``/`` ``,`` ...), which some gateways treat as a
+    different request.
+    """
+    strip_set = {p.lower() for p in strip_params}
+    kept = [
+        piece
+        for piece in raw_query.split("&")
+        if piece and unquote_plus(piece.partition("=")[0]).lower() not in strip_set
+    ]
+    return "&".join(kept)
+
+
 def resolve_upstream_url(
     path: str,
     query_items: list[tuple[str, str]],
     gateway: GatewayConfig,
+    *,
+    raw_query: str | None = None,
 ) -> str:
-    """Resolve incoming path + cleaned query against gateway.routes or upstream_base_url."""
+    """Resolve incoming path + cleaned query against gateway.routes or upstream_base_url.
+
+    ``path`` is the request path as sent by the harness, still percent-encoded. It is
+    forwarded byte-for-byte apart from escaping characters that are illegal in a path.
+    When ``raw_query`` is given it is used verbatim (it must already have the API-key
+    parameters removed) instead of re-encoding ``query_items``.
+    """
     norm_path = path if path.startswith("/") else "/" + path
 
     # Longest segment-boundary prefix match on routes
@@ -122,10 +155,15 @@ def resolve_upstream_url(
     joined_path = f"{base_path}{remainder}" if remainder else (base_path or "/")
     if not joined_path.startswith("/"):
         joined_path = "/" + joined_path
+    joined_path = quote(joined_path, safe=_ENCODED_PATH_SAFE)
 
     # Merge any static query params on upstream_base_url with incoming query params
-    merged_query = list(parse_qsl(parsed.query, keep_blank_values=True)) + list(query_items)
-    query_str = urlencode(merged_query, doseq=True)
+    static_items = list(parse_qsl(parsed.query, keep_blank_values=True))
+    if raw_query is None:
+        query_str = urlencode(static_items + list(query_items), doseq=True)
+    else:
+        incoming = quote(raw_query, safe=_ENCODED_QUERY_SAFE)
+        query_str = "&".join(part for part in (urlencode(static_items, doseq=True), incoming) if part)
 
     return urlunsplit((parsed.scheme, parsed.netloc, joined_path, query_str, ""))
 
@@ -139,6 +177,9 @@ def build_upstream_request(
     gateway: GatewayConfig,
 ) -> RemappedRequest:
     """Transform an incoming harness request into an Azure AI Gateway upstream request.
+
+    ``path`` and ``raw_query`` must be the raw, still percent-encoded values from the
+    request line (not aiohttp's decoded ``request.path`` / ``request.query_string``).
 
     - Extracts the harness API key from Authorization / x-api-key / api-key / Ocp-Apim-Subscription-Key / x-goog-api-key / query
     - Strips incoming auth/key & hop-by-hop headers
@@ -163,7 +204,12 @@ def build_upstream_request(
             + ")."
         )
 
-    upstream_url = resolve_upstream_url(path, cleaned_query, gateway)
+    upstream_url = resolve_upstream_url(
+        path,
+        cleaned_query,
+        gateway,
+        raw_query=strip_query_params_raw(raw_query, gateway.incoming_api_key_query_params),
+    )
 
     # Collect any additional headers nominated by the Connection header
     connection_nominated: set[str] = set()

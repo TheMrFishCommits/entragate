@@ -10,31 +10,22 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-$VenvPythonW = Join-Path $RepoRoot ".venv\Scripts\pythonw.exe"
 $VenvPython  = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 
 $PythonExe = if (Test-Path $VenvPython) { $VenvPython } else { "python" }
-$PythonWExe = if (Test-Path $VenvPythonW) { $VenvPythonW } else { $PythonExe }
-
-$CommonArgs = @("-m", "entragate")
-if ($ConfigPath) {
-    $CommonArgs += @("--config", $ConfigPath)
-}
+$ConfigArgs = if ($ConfigPath) { @("--config", $ConfigPath) } else { @() }
 
 if ($LoginFirst) {
-    & $PythonExe @($CommonArgs + @("login"))
+    & $PythonExe -m entragate login @ConfigArgs
     if ($LASTEXITCODE -ne 0) {
         throw "Microsoft login failed."
     }
 }
 
-$ServeArgs = @("-m", "entragate", "serve")
-if ($ConfigPath) {
-    $ServeArgs += @("--config", $ConfigPath)
-}
-
 Write-Host "Starting per-user entragate in background..." -ForegroundColor Cyan
-Start-Process -FilePath $PythonWExe -ArgumentList $ServeArgs -WindowStyle Hidden
-
-Start-Sleep -Seconds 2
-& $PythonExe @("-m", "entragate", "status") + $(if ($ConfigPath) { @("--config", $ConfigPath) } else { @() })
+# "start" launches the windowless proxy, waits until it answers, and is a no-op if it is already running.
+& $PythonExe -m entragate start @ConfigArgs
+if ($LASTEXITCODE -ne 0) {
+    throw "entragate did not start. See %LOCALAPPDATA%\entragate\proxy.log."
+}
+& $PythonExe -m entragate status @ConfigArgs

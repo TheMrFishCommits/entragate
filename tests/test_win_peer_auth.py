@@ -11,9 +11,13 @@ import pytest
 
 from entragate.win_peer_auth import (
     MIB_TCP_STATE_ESTAB,
+    ListenerOwner,
     TcpConnectionRow,
     WindowsPeerVerifier,
+    _pick_listener_pid,
 )
+
+MIB_TCP_STATE_LISTEN = 2
 
 
 class _FakeBackend:
@@ -163,3 +167,67 @@ def test_real_windows_kernel_peer_sid_attribution_for_child_process():
     finally:
         proc.wait(timeout=5)
         srv.close()
+
+
+# --------------------------------------------------------------------------------------
+# Who holds a loopback listening port?
+# --------------------------------------------------------------------------------------
+MY_SID = "S-1-5-21-1000-2000-3000-1001"
+WILDCARD = "0.0.0.0"  # noqa: S104 - a listener-table value, never bound
+
+
+class _ListenerBackend(_FakeBackend):
+    def __init__(self, listeners: list[TcpConnectionRow], **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._listeners = listeners
+
+    def list_ipv4_tcp_listeners(self) -> list[TcpConnectionRow]:
+        return list(self._listeners)
+
+
+class _BrokenListenerBackend(_FakeBackend):
+    def list_ipv4_tcp_listeners(self) -> list[TcpConnectionRow]:
+        raise OSError("GetExtendedTcpTable failed with code 5")
+
+
+def _listen(ip: str, port: int, pid: int) -> TcpConnectionRow:
+    return TcpConnectionRow(MIB_TCP_STATE_LISTEN, ip, port, WILDCARD, 0, pid)
+
+
+def test_pick_listener_pid_prefers_the_loopback_row_over_the_wildcard_row():
+    rows = [_listen(WILDCARD, 41000, 111), _listen("127.0.0.1", 41000, 222), _listen("127.0.0.1", 41001, 333)]
+    assert _pick_listener_pid(rows, 41000) == 222
+    assert _pick_listener_pid(list(reversed(rows)), 41000) == 222
+
+
+def test_pick_listener_pid_falls_back_to_the_wildcard_row_and_is_none_when_absent():
+    rows = [_listen(WILDCARD, 41000, 111), _listen("10.0.0.5", 41002, 444)]
+    assert _pick_listener_pid(rows, 41000) == 111
+    assert _pick_listener_pid(rows, 41002) is None  # bound to another interface only
+    assert _pick_listener_pid(rows, 41003) is None
+    assert _pick_listener_pid([], 41000) is None
+
+
+@pytest.mark.parametrize(
+    ("owner_sid", "expected_same_user"),
+    [
+        (MY_SID, True),
+        (MY_SID.lower(), True),  # SID comparison is case-insensitive
+        ("S-1-5-21-1000-2000-3000-1002", False),  # another user's process
+        (None, False),  # cannot open the process: most likely another user's
+    ],
+)
+def test_loopback_listener_owner_compares_the_owning_process_sid(owner_sid, expected_same_user):
+    backend = _ListenerBackend([_listen("127.0.0.1", 41000, 9100)], pid_sids={9100: owner_sid})
+    owner = WindowsPeerVerifier(backend=backend).loopback_listener_owner(41000)
+    assert owner == ListenerOwner(pid=9100, same_user=expected_same_user)
+
+
+def test_loopback_listener_owner_is_unknown_when_nothing_listens():
+    backend = _ListenerBackend([_listen("127.0.0.1", 41001, 9100)], pid_sids={9100: MY_SID})
+    assert WindowsPeerVerifier(backend=backend).loopback_listener_owner(41000) == ListenerOwner(None, None)
+
+
+@pytest.mark.parametrize("backend", [_FakeBackend(), _BrokenListenerBackend()], ids=["no-method", "raises"])
+def test_loopback_listener_owner_is_unknown_when_the_table_cannot_be_read(backend):
+    assert WindowsPeerVerifier(backend=backend).loopback_listener_owner(41000) == ListenerOwner(None, None)

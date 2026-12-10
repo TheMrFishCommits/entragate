@@ -172,3 +172,14 @@ def test_hop_by_hop_and_connection_nominated_headers_stripped():
         )
     )
     assert resp_hdrs == {"Content-Type": "text/event-stream", "x-request-id": "abc"}
+
+
+def test_strip_query_params_raw_keeps_other_bytes_untouched():
+    from entragate.headers import strip_query_params_raw
+
+    keys = ("subscription-key", "api-key", "key")
+    assert strip_query_params_raw("a=1+2&KEY=secret&b=%20&flag&c=x:y/z", keys) == "a=1+2&b=%20&flag&c=x:y/z"
+    assert strip_query_params_raw("api%2Dkey=secret&x=1", keys) == "x=1"  # encoded name still stripped
+    assert strip_query_params_raw("key=&key&x=1&&", keys) == "x=1"
+    assert strip_query_params_raw("", keys) == ""
+    assert strip_query_params_raw("monkey=1&keys=2", keys) == "monkey=1&keys=2"

@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 # Win32 constants
 AF_INET = 2
+TCP_TABLE_OWNER_PID_LISTENER = 3
 TCP_TABLE_OWNER_PID_CONNECTIONS = 4
 NO_ERROR = 0
 ERROR_INSUFFICIENT_BUFFER = 122
@@ -56,6 +57,14 @@ class PeerAuthResult:
     peer_pid: int | None = None
     peer_sid: str | None = None
     peer_session_id: int | None = None
+
+
+@dataclass(frozen=True)
+class ListenerOwner:
+    """Who holds a loopback listening port. ``same_user`` is None when it cannot be told."""
+
+    pid: int | None
+    same_user: bool | None
 
 
 @dataclass(frozen=True)
@@ -250,6 +259,13 @@ class WindowsPeerInspectorBackend:
         return int(session_id.value)
 
     def list_ipv4_tcp_connections(self) -> list[TcpConnectionRow]:
+        return self._read_tcp_table(TCP_TABLE_OWNER_PID_CONNECTIONS)
+
+    def list_ipv4_tcp_listeners(self) -> list[TcpConnectionRow]:
+        """Listening IPv4 sockets (remote address/port are meaningless for these rows)."""
+        return self._read_tcp_table(TCP_TABLE_OWNER_PID_LISTENER)
+
+    def _read_tcp_table(self, table_class: int) -> list[TcpConnectionRow]:
         size = wintypes.DWORD(0)
         # Initial size probe
         ret = self._iphlpapi.GetExtendedTcpTable(
@@ -257,7 +273,7 @@ class WindowsPeerInspectorBackend:
             ctypes.byref(size),
             False,
             AF_INET,
-            TCP_TABLE_OWNER_PID_CONNECTIONS,
+            table_class,
             0,
         )
         if ret not in (NO_ERROR, ERROR_INSUFFICIENT_BUFFER):
@@ -273,7 +289,7 @@ class WindowsPeerInspectorBackend:
                 ctypes.byref(size),
                 False,
                 AF_INET,
-                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                table_class,
                 0,
             )
             if ret == NO_ERROR:
@@ -305,6 +321,37 @@ class WindowsPeerInspectorBackend:
         return rows
 
 
+_shared_backend: WindowsPeerInspectorBackend | None = None
+
+
+def loopback_listener_pid(port: int) -> int | None:
+    """PID that owns the listening socket on ``127.0.0.1:<port>`` (or ``0.0.0.0:<port>``).
+
+    Returns None when nothing is listening. Raises ``OSError`` when the TCP table cannot be
+    read (including on non-Windows platforms), so callers can fall back to another check.
+    Unlike a test ``bind()``, this never occupies the port, so it cannot collide with a
+    proxy that is starting at the same moment.
+    """
+    global _shared_backend
+    if sys.platform != "win32":
+        raise OSError("TCP listener table is only available on Windows")
+    if _shared_backend is None:
+        _shared_backend = WindowsPeerInspectorBackend()
+    return _pick_listener_pid(_shared_backend.list_ipv4_tcp_listeners(), port)
+
+
+def _pick_listener_pid(rows: list[TcpConnectionRow], port: int) -> int | None:
+    wildcard: int | None = None
+    for row in rows:
+        if row.local_port != port:
+            continue
+        if row.local_ip == "127.0.0.1":
+            return row.owning_pid
+        if row.local_ip == "0.0.0.0":  # noqa: S104  # nosec B104 - comparing, not binding
+            wildcard = row.owning_pid
+    return wildcard
+
+
 class WindowsPeerVerifier:
     """Verifies incoming loopback TCP connections belong to the current Windows user."""
 
@@ -318,6 +365,30 @@ class WindowsPeerVerifier:
         self.strict_session_id = strict_session_id
         self.expected_sid: str = self._backend.get_current_user_sid()
         self.expected_session_id: int = self._backend.get_current_session_id()
+
+    def loopback_listener_owner(self, port: int) -> ListenerOwner:
+        """Best-effort answer to "whose process is listening on my port?".
+
+        Used only to choose a recovery path and a log message (never to grant access):
+        ``same_user`` is None whenever the listener table or the owning process cannot be
+        inspected, and callers must treat None as "possibly another user".
+        """
+        backend = getattr(self, "_backend", None)
+        lister = getattr(backend, "list_ipv4_tcp_listeners", None)
+        if backend is None or lister is None:
+            return ListenerOwner(pid=None, same_user=None)
+        try:
+            pid = _pick_listener_pid(lister(), port)
+            if pid is None:
+                return ListenerOwner(pid=None, same_user=None)
+            sid = backend.get_process_sid(pid)
+        except Exception as exc:
+            logger.debug("Listener owner lookup failed for port %d: %s", port, exc)
+            return ListenerOwner(pid=None, same_user=None)
+        if not sid:
+            # A standard user cannot open another user's process: most likely not ours.
+            return ListenerOwner(pid=pid, same_user=False)
+        return ListenerOwner(pid=pid, same_user=sid.upper() == self.expected_sid.upper())
 
     def verify_peer(
         self,

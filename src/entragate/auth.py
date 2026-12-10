@@ -32,6 +32,7 @@ class AuthStatus:
     tenant_id: str | None = None
     expires_at: float | None = None
     cache_path: str | None = None
+    busy: bool = False
 
 
 class TokenProvider(Protocol):
@@ -158,7 +159,12 @@ class EntraTokenProvider:
 
     def _select_cached_account_offline(self) -> dict[str, Any] | None:
         """Inspect MSAL token cache accounts without triggering OIDC discovery over the network."""
-        accounts = self._cache.find(msal.TokenCache.CredentialType.ACCOUNT)
+        # TokenCache.find() is deprecated in newer MSAL releases in favour of search().
+        search = getattr(self._cache, "search", None)
+        if search is not None:
+            accounts = list(search(msal.TokenCache.CredentialType.ACCOUNT))
+        else:
+            accounts = self._cache.find(msal.TokenCache.CredentialType.ACCOUNT)
         if not accounts:
             return None
         if self.config.login_hint:
@@ -242,9 +248,9 @@ class EntraTokenProvider:
             if not force_prompt:
                 token = self._acquire_silent_locked(force_refresh=False)
                 if token:
-                    return self._status_locked()
+                    return self._status_snapshot()
             self._acquire_interactive_locked(force_prompt=force_prompt)
-            return self._status_locked()
+            return self._status_snapshot()
 
     async def get_access_token(self, *, force_refresh: bool = False) -> str:
         return await asyncio.to_thread(
@@ -267,12 +273,13 @@ class EntraTokenProvider:
             self._store.clear()
             logger.info("Cleared per-user Microsoft Entra ID token cache.")
 
-    def _status_locked(self) -> AuthStatus:
+    def _status_snapshot(self, *, busy: bool = False) -> AuthStatus:
         account = self._select_cached_account_offline()
         if not account:
             return AuthStatus(
                 authenticated=False,
                 cache_path=str(self.config.resolved_token_cache_path),
+                busy=busy,
             )
         return AuthStatus(
             authenticated=True,
@@ -280,8 +287,17 @@ class EntraTokenProvider:
             tenant_id=account.get("realm") or self.config.tenant_id,
             expires_at=self._last_expires_at,
             cache_path=str(self.config.resolved_token_cache_path),
+            busy=busy,
         )
 
     def get_status(self) -> AuthStatus:
-        with self._lock:
-            return self._status_locked()
+        """Report cached sign-in state without ever waiting on the token lock.
+
+        The lock is held for the whole of an interactive sign-in (minutes). Status is read
+        from the in-memory MSAL cache, which has its own short-lived internal lock, so the
+        health endpoint and ``entragate status`` stay responsive while a login is open.
+        """
+        acquired = self._lock.acquire(blocking=False)
+        if acquired:
+            self._lock.release()
+        return self._status_snapshot(busy=not acquired)
