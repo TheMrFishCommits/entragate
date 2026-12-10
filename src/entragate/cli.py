@@ -77,6 +77,9 @@ def _configure_logging(config: ProxyConfig) -> None:
 def _cmd_serve(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     if args.port is not None:
+        if args.port != 0 and not 1024 <= args.port <= 65535:
+            print(f"Error: --port must be 0 or in 1024..65535, got {args.port}", file=sys.stderr)
+            return 1
         config = replace(config, server=replace(config.server, port=args.port))
     if args.no_hkcu_env:
         config = replace(config, server=replace(config.server, publish_hkcu_env=False))

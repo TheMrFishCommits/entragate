@@ -65,12 +65,20 @@ from entragate.win_env import (
     write_last_port,
     write_runtime_info,
 )
-from entragate.win_peer_auth import PeerAuthResult, WindowsPeerVerifier
+from entragate.win_peer_auth import ListenerOwner, PeerAuthResult, WindowsPeerVerifier
 
 logger = logging.getLogger(__name__)
-PEER_AUTH_KEY: web.RequestKey[PeerAuthResult] = web.RequestKey("peer_auth", PeerAuthResult)
-LOCAL_PATH_KEY: web.RequestKey[str] = web.RequestKey("local_path", str)
-LOCAL_QUERY_KEY: web.RequestKey[str] = web.RequestKey("local_query", str)
+
+
+def _request_key(name: str, value_type: type) -> Any:
+    # web.RequestKey only exists in recent aiohttp releases; older ones take plain strings.
+    factory = getattr(web, "RequestKey", None)
+    return factory(name, value_type) if factory is not None else f"entragate.{name}"
+
+
+PEER_AUTH_KEY = _request_key("peer_auth", PeerAuthResult)
+LOCAL_PATH_KEY = _request_key("local_path", str)
+LOCAL_QUERY_KEY = _request_key("local_query", str)
 
 MANAGEMENT_PREFIX = "/_proxy"
 # First path segments that belong to EntraGate itself and are never forwarded upstream,
@@ -803,17 +811,40 @@ async def run_proxy_server(
     # Bind first and investigate only if that fails: there is no gap between "checked that
     # the port is free" and "took it" in which a second start could slip through.
     moved_reason: str | None = None
+    sock: socket.socket | None = None
+    bind_error: OSError | None = None
+    shadow: ListenerOwner | None = None
     try:
         sock = bind_exclusive_loopback_socket(srv.host, first_choice, fixed_port=True)
-    except OSError as bind_error:
-        state = await asyncio.to_thread(
-            inspect_port, srv.host, first_choice, url_secret, attempts=STARTUP_PROBE_ATTEMPTS
-        )
-        if state.instance is not None:
-            raise AlreadyRunningError(state.instance) from None
+    except OSError as exc:
+        bind_error = exc
+    else:
+        # The bind succeeds even if another process listens on all addresses (0.0.0.0 / ::)
+        # at this port, and that process receives loopback requests whenever EntraGate is
+        # not running. If it is not this user's, give the port up as if it were taken.
+        shadow = await asyncio.to_thread(peer_verifier.wildcard_listener_owner, first_choice)
+        if shadow is not None and shadow.same_user is not True:
+            sock.close()
+            sock = None
+        else:
+            shadow = None
 
-        owner = peer_verifier.loopback_listener_owner(first_choice)
-        if not state.listening:
+    if sock is None:
+        if shadow is not None:
+            owner = shadow
+            moved_reason = "foreign"
+            url_secret = replace_url_secret()
+        else:
+            state = await asyncio.to_thread(
+                inspect_port, srv.host, first_choice, url_secret, attempts=STARTUP_PROBE_ATTEMPTS
+            )
+            if state.instance is not None:
+                raise AlreadyRunningError(state.instance) from None
+            owner = peer_verifier.loopback_listener_owner(first_choice)
+
+        if moved_reason is not None:
+            pass
+        elif not state.listening:
             # Nothing is listening, yet the port cannot be bound (for example it lies in a
             # range Windows has reserved). No one is receiving requests there.
             moved_reason = "unbindable"
@@ -837,7 +868,8 @@ async def run_proxy_server(
                     + (f" (PID {owner.pid})" if owner.pid else "")
                     + " that is not your EntraGate"
                 )
-                + f", so EntraGate cannot start ({bind_error})."
+                + ", so EntraGate cannot start"
+                + (f" ({bind_error})." if bind_error else ".")
             )
             if moved_reason == "foreign":
                 message += (
@@ -847,9 +879,13 @@ async def run_proxy_server(
                 )
             raise PortUnavailableError(message) from bind_error
 
+        fallback = compute_preferred_port(peer_verifier.expected_sid, srv.port_min, srv.port_max)
+        if fallback == first_choice:
+            # first_choice may still be bindable (wildcard-listener case): never return to it.
+            fallback = first_choice + 1 if first_choice < srv.port_max else srv.port_min
         sock = bind_exclusive_loopback_socket(
             srv.host,
-            compute_preferred_port(peer_verifier.expected_sid, srv.port_min, srv.port_max),
+            fallback,
             fixed_port=False,
             port_min=srv.port_min,
             port_max=srv.port_max,
@@ -886,7 +922,9 @@ async def run_proxy_server(
         sock.close()
         raise
 
-    _publish_endpoint(config, peer_verifier, actual_port, url_secret)
+    # Off the event loop: publishing broadcasts a settings change to every window, which
+    # can take seconds, and the listener is already accepting requests.
+    await asyncio.to_thread(_publish_endpoint, config, peer_verifier, actual_port, url_secret)
 
     if moved_reason == "foreign":
         logger.warning(

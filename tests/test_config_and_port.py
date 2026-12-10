@@ -241,3 +241,17 @@ def test_unparseable_upstream_is_a_config_error_not_a_raw_value_error(url):
     with pytest.raises(ConfigError, match="upstream_base_url") as excinfo:
         parse_config_dict(raw)
     assert type(excinfo.value) is ConfigError
+
+
+@pytest.mark.parametrize("template", ["{base}", "{0}", "{url"])
+def test_env_export_templates_with_unknown_placeholders_are_a_config_error(template):
+    raw = _valid_raw()
+    raw.setdefault("server", {})["env_exports"] = {"MY_URL": template}
+    with pytest.raises(ConfigError, match=r"env_exports\.MY_URL"):
+        parse_config_dict(raw)
+
+
+def test_env_export_templates_may_use_url_port_and_host():
+    raw = _valid_raw()
+    raw.setdefault("server", {})["env_exports"] = {"MY_URL": "{url}/v1", "MY_PORT": "{host}:{port}"}
+    assert parse_config_dict(raw).server.env_exports["MY_URL"] == "{url}/v1"

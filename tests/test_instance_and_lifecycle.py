@@ -532,3 +532,52 @@ async def test_fixed_port_held_by_my_own_other_program_fails_and_keeps_the_secre
     assert load_or_create_url_secret() == secret
     assert read_runtime_info() is None
     assert not any(secret in path for path in seen)
+
+
+class _WildcardListenerVerifier(_AllowVerifier):
+    """Reports another process listening on all addresses at one port."""
+
+    def __init__(self, port: int, owner: ListenerOwner) -> None:
+        super().__init__()
+        self._port = port
+        self._owner = owner
+
+    def wildcard_listener_owner(self, port: int) -> ListenerOwner | None:
+        return self._owner if port == self._port else None
+
+
+async def test_all_address_listener_of_another_user_moves_the_proxy_and_retires_the_secret(caplog):
+    # The usual port can be bound on 127.0.0.1, but another user's process listens on it
+    # on all addresses and gets the requests whenever the proxy is down.
+    usual = _free_port()
+    write_last_port(usual)
+    old_secret = load_or_create_url_secret()
+    verifier = _WildcardListenerVerifier(usual, ListenerOwner(pid=456, same_user=False))
+
+    with caplog.at_level("WARNING", logger="entragate"):
+        async with _running_proxy(_config(), verifier) as runtime:
+            assert runtime.port != usual
+            assert load_or_create_url_secret() != old_secret
+    assert "replaced your private URL secret" in caplog.text
+    assert "PID 456" in caplog.text
+
+
+async def test_all_address_listener_of_my_own_changes_nothing():
+    usual = _free_port()
+    write_last_port(usual)
+    old_secret = load_or_create_url_secret()
+    verifier = _WildcardListenerVerifier(usual, ListenerOwner(pid=456, same_user=True))
+    async with _running_proxy(_config(), verifier) as runtime:
+        assert runtime.port == usual
+        assert load_or_create_url_secret() == old_secret
+
+
+async def test_fixed_port_with_another_users_all_address_listener_fails():
+    port = _free_port()
+    old_secret = load_or_create_url_secret()
+    verifier = _WildcardListenerVerifier(port, ListenerOwner(pid=456, same_user=False))
+    with pytest.raises(PortUnavailableError) as excinfo:
+        await run_proxy_server(_config(port), _Tokens(), verifier, stop_event=_already_set_event())
+    assert "PID 456" in str(excinfo.value)
+    assert load_or_create_url_secret() != old_secret
+    assert read_runtime_info() is None

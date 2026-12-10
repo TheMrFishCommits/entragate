@@ -342,6 +342,14 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path | None = None) -
         env_exports = {"ENTRAGATE_URL": "{url}"}
     else:
         env_exports = {str(k).strip(): str(v) for k, v in env_exports_raw.items() if str(k).strip()}
+    for name, template in env_exports.items():
+        try:
+            template.format(url="", port=0, host="")
+        except (KeyError, IndexError, ValueError) as exc:
+            raise ConfigError(
+                f"server.env_exports.{name}: only {{url}}, {{port}} and {{host}} may be used "
+                f"in the value ({type(exc).__name__}: {exc})"
+            ) from exc
 
     allowed_origins_raw = srv_raw.get("allowed_origins") or []
     if isinstance(allowed_origins_raw, str):

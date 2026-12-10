@@ -111,3 +111,25 @@ def test_background_command_runs_serve_with_the_given_config(tmp_path):
     cmd = background_serve_command(tmp_path / "my config.toml")
     assert cmd[-3:] == ["serve", "--config", str((tmp_path / "my config.toml").resolve())]
     assert background_serve_command()[-1] == "serve"
+
+
+def test_secret_file_that_cannot_be_opened_is_never_replaced_not_even_by_serve(monkeypatch):
+    secret = load_or_create_url_secret()
+    path = get_url_secret_path()
+    stored = path.read_bytes()
+    real_read = type(path).read_bytes
+
+    def locked(self):
+        if self == path:
+            raise PermissionError(13, "The process cannot access the file")
+        return real_read(self)
+
+    # A transient failure to open the file is not corruption: repairing here would swap the
+    # secret out from under a proxy that is running with the stored one.
+    with monkeypatch.context() as patched:
+        patched.setattr(type(path), "read_bytes", locked)
+        for repair in (False, True):
+            with pytest.raises(UrlSecretError):
+                load_or_create_url_secret(repair=repair)
+    assert path.read_bytes() == stored
+    assert load_or_create_url_secret() == secret

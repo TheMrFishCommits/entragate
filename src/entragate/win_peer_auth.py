@@ -12,6 +12,7 @@ when another user's process connects), or SID mismatch rejects the connection.
 from __future__ import annotations
 
 import ctypes
+import ipaddress
 import logging
 import os
 import socket
@@ -25,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 # Win32 constants
 AF_INET = 2
+AF_INET6 = 23
 TCP_TABLE_OWNER_PID_LISTENER = 3
 TCP_TABLE_OWNER_PID_CONNECTIONS = 4
 NO_ERROR = 0
@@ -265,14 +267,63 @@ class WindowsPeerInspectorBackend:
         """Listening IPv4 sockets (remote address/port are meaningless for these rows)."""
         return self._read_tcp_table(TCP_TABLE_OWNER_PID_LISTENER)
 
+    def list_ipv6_tcp_listeners(self) -> list[TcpConnectionRow]:
+        """Listening IPv6 sockets (a dual-stack ``::`` listener also receives IPv4 traffic)."""
+        buf = self._fetch_tcp_table(AF_INET6, TCP_TABLE_OWNER_PID_LISTENER)
+        # MIB_TCP6ROW_OWNER_PID: local addr[16], scope, port, remote addr[16], scope, port,
+        # state, owning pid = 56 bytes.
+        row_size = 56
+        num_entries = struct.unpack_from("=I", buf, 0)[0]
+        rows: list[TcpConnectionRow] = []
+        for i in range(num_entries):
+            offset = 4 + i * row_size
+            if offset + row_size > len(buf):
+                break
+            local_port, = struct.unpack_from("=I", buf, offset + 20)
+            state, pid = struct.unpack_from("=II", buf, offset + 48)
+            rows.append(
+                TcpConnectionRow(
+                    state=int(state),
+                    local_ip=str(ipaddress.IPv6Address(buf[offset : offset + 16])),
+                    local_port=_dword_to_port(local_port),
+                    remote_ip="::",
+                    remote_port=0,
+                    owning_pid=int(pid),
+                )
+            )
+        return rows
+
     def _read_tcp_table(self, table_class: int) -> list[TcpConnectionRow]:
+        raw = self._fetch_tcp_table(AF_INET, table_class)
+        num_entries = struct.unpack_from("=I", raw, 0)[0]
+        row_size = ctypes.sizeof(_MIB_TCPROW_OWNER_PID)
+        rows: list[TcpConnectionRow] = []
+
+        for i in range(num_entries):
+            offset = 4 + i * row_size
+            if offset + row_size > len(raw):
+                break
+            row = _MIB_TCPROW_OWNER_PID.from_buffer_copy(raw, offset)
+            rows.append(
+                TcpConnectionRow(
+                    state=int(row.dwState),
+                    local_ip=_dword_to_ipv4(row.dwLocalAddr),
+                    local_port=_dword_to_port(row.dwLocalPort),
+                    remote_ip=_dword_to_ipv4(row.dwRemoteAddr),
+                    remote_port=_dword_to_port(row.dwRemotePort),
+                    owning_pid=int(row.dwOwningPid),
+                )
+            )
+        return rows
+
+    def _fetch_tcp_table(self, family: int, table_class: int) -> bytes:
         size = wintypes.DWORD(0)
         # Initial size probe
         ret = self._iphlpapi.GetExtendedTcpTable(
             None,
             ctypes.byref(size),
             False,
-            AF_INET,
+            family,
             table_class,
             0,
         )
@@ -288,7 +339,7 @@ class WindowsPeerInspectorBackend:
                 buf,
                 ctypes.byref(size),
                 False,
-                AF_INET,
+                family,
                 table_class,
                 0,
             )
@@ -298,27 +349,7 @@ class WindowsPeerInspectorBackend:
                 raise OSError(f"GetExtendedTcpTable failed with code {ret}")
         else:
             raise OSError("GetExtendedTcpTable kept returning ERROR_INSUFFICIENT_BUFFER")
-
-        num_entries = struct.unpack_from("=I", buf.raw, 0)[0]
-        row_size = ctypes.sizeof(_MIB_TCPROW_OWNER_PID)
-        rows: list[TcpConnectionRow] = []
-
-        for i in range(num_entries):
-            offset = 4 + i * row_size
-            if offset + row_size > len(buf.raw):
-                break
-            row = _MIB_TCPROW_OWNER_PID.from_buffer_copy(buf.raw, offset)
-            rows.append(
-                TcpConnectionRow(
-                    state=int(row.dwState),
-                    local_ip=_dword_to_ipv4(row.dwLocalAddr),
-                    local_port=_dword_to_port(row.dwLocalPort),
-                    remote_ip=_dword_to_ipv4(row.dwRemoteAddr),
-                    remote_port=_dword_to_port(row.dwRemotePort),
-                    owning_pid=int(row.dwOwningPid),
-                )
-            )
-        return rows
+        return buf.raw
 
 
 _shared_backend: WindowsPeerInspectorBackend | None = None
@@ -389,6 +420,48 @@ class WindowsPeerVerifier:
             # A standard user cannot open another user's process: most likely not ours.
             return ListenerOwner(pid=pid, same_user=False)
         return ListenerOwner(pid=pid, same_user=sid.upper() == self.expected_sid.upper())
+
+    def wildcard_listener_owner(self, port: int) -> ListenerOwner | None:
+        """Another process listening on *all* addresses (``0.0.0.0`` or ``::``) at ``port``.
+
+        An exclusive bind on ``127.0.0.1:<port>`` succeeds even while such a listener exists,
+        and that listener receives loopback connections whenever the proxy is not running.
+        Returns None when there is none or the listener tables cannot be read; prefers
+        reporting a listener that is not this user's. Best effort, like
+        ``loopback_listener_owner``: used to choose a recovery path, never to grant access.
+        """
+        backend = getattr(self, "_backend", None)
+        if backend is None:
+            return None
+        pids: list[int] = []
+        for lister_name, any_addr in (
+            ("list_ipv4_tcp_listeners", str(ipaddress.IPv4Address(0))),  # the all-addresses row
+            ("list_ipv6_tcp_listeners", "::"),
+        ):
+            lister = getattr(backend, lister_name, None)
+            if lister is None:
+                continue
+            try:
+                rows = lister()
+            except Exception as exc:
+                logger.debug("Wildcard listener lookup (%s) failed: %s", lister_name, exc)
+                continue
+            pids.extend(
+                row.owning_pid
+                for row in rows
+                if row.local_port == port and row.local_ip == any_addr and row.owning_pid != os.getpid()
+            )
+        found: ListenerOwner | None = None
+        for pid in dict.fromkeys(pids):
+            try:
+                sid = backend.get_process_sid(pid)
+            except Exception:
+                sid = None
+            same = bool(sid) and sid.upper() == self.expected_sid.upper()
+            if not same:
+                return ListenerOwner(pid=pid, same_user=False)
+            found = found or ListenerOwner(pid=pid, same_user=True)
+        return found
 
     def verify_peer(
         self,

@@ -142,13 +142,27 @@ class UrlSecretError(RuntimeError):
 
 
 def _read_url_secret(path: Path) -> str | None:
+    """Return the stored secret, or None if there is no usable one.
+
+    A file that exists but cannot be *opened* right now (locked by another process, access
+    denied) is not the same as a damaged one: that raises ``UrlSecretError`` so that no
+    caller, not even ``serve``, replaces a secret a running proxy may be using.
+    """
     try:
         raw = path.read_bytes()
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise UrlSecretError(
+            f"Your stored private URL secret ({path}) could not be opened ({type(exc).__name__}). "
+            "Try again in a moment."
+        ) from exc
+    try:
         if not raw:
             return None
         plaintext = unprotect_bytes(raw, entropy=_URL_SECRET_ENTROPY) if sys.platform == "win32" else raw
         value = plaintext.decode("ascii")
-    except (OSError, DPAPIError, UnicodeDecodeError):
+    except (DPAPIError, UnicodeDecodeError):
         return None
     if not _URL_SECRET_RE.fullmatch(value):
         return None

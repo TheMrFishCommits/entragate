@@ -30,6 +30,8 @@ terminal; harnesses with a pasted URL need the new one from `entragate env` / `S
   it probes the holder. Its own running proxy: no second copy is started. Otherwise it moves to
   another port and logs a warning saying why (unbindable, own-process or foreign). The URL
   secret is replaced only in the "foreign" case (holder not proven to be the same user).
+- At start-up the proxy also looks for another user's process listening on *all* addresses at
+  its port (which a loopback bind does not conflict with) and treats it like a held port.
 - `entragate rotate-secret` fails closed (see below).
 - The URL secret file is created atomically. An unreadable or corrupt secret file is an error
   (`UrlSecretError`) for ordinary commands and is repaired only by `serve`.
@@ -82,6 +84,6 @@ terminal; harnesses with a pasted URL need the new one from `entragate env` / `S
   file cannot be read; run `entragate rotate-secret` (or let `serve` repair it).
 
 ### Testing
-- The automated tests (142) use fakes, local test servers and the real Win32 calls on the test
+- The automated tests (154) use fakes, local test servers and the real Win32 calls on the test
   machine. They were not run against a real Microsoft Entra tenant, a real Azure AI Gateway or a
   real multi-user Remote Desktop server.
