@@ -62,7 +62,7 @@ flowchart TB
 
     subgraph Cloud["Microsoft Azure"]
         Entra["Microsoft Entra ID\nOAuth 2.0 Auth Code + PKCE / WAM"]
-        APIM["Azure AI Gateway (APIM)\nValidates Entra JWT + Subscription/API Key"]
+        APIM["Azure AI Gateway\n(ai.gateway.azure.com resource or APIM)\nValidates Entra JWT + API/Subscription Key"]
         Models["Azure AI Foundry / OpenAI / Anthropic Backends"]
         APIM --> Models
     end

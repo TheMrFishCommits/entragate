@@ -31,8 +31,10 @@ login_timeout_seconds = 180
 
 
 [gateway]
-# Your Azure API Management (AI Gateway) base URL
-upstream_base_url = "https://your-apim-name.azure-api.net"
+# Your Azure AI Gateway runtime endpoint URL:
+#   - Dedicated Azure AI Gateway resource (https://ai.gateway.azure.com/, Microsoft.ApiManagement/aigateways)
+#   - Or Azure API Management (APIM) AI Gateway (e.g. https://your-apim-name.azure-api.net)
+upstream_base_url = "https://your-ai-gateway-endpoint"
 
 # Header where Azure AI Gateway expects the Microsoft Entra ID JWT
 jwt_header = "Authorization"

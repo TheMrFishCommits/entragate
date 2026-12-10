@@ -36,7 +36,7 @@ Use your **normal Azure AI Gateway API key** in your harness's API key setting, 
 | **OpenCode / Aider** | `OPENAI_BASE_URL = "$env:ENTRAGATE_URL/openai/v1"` | `OPENAI_API_KEY = "<your-apim-key>"` |
 | **Azure OpenAI SDK** | `AZURE_OPENAI_ENDPOINT = "$env:ENTRAGATE_URL"` | `AZURE_OPENAI_API_KEY = "<your-apim-key>"` |
 
-*(Exact path suffix like `/openai/v1` or `/anthropic` depends on the API paths configured in your company's Azure AI Gateway / APIM.)*
+*(Exact path suffix like `/openai/v1` or `/anthropic` depends on the model routes configured in your Azure AI Gateway — whether using the dedicated [Azure AI Gateway](https://ai.gateway.azure.com/) resource or Azure API Management.)*
 
 ---
 

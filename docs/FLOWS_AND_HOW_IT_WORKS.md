@@ -53,7 +53,7 @@ sequenceDiagram
     participant Proxy as Alice's Proxy (127.0.0.1:43821)
     participant Kernel as Windows Kernel (iphlpapi + advapi32)
     participant Auth as EntraTokenProvider (MSAL + DPAPI)
-    participant APIM as Azure AI Gateway (APIM)
+    participant APIM as Azure AI Gateway (AI Gateway resource / APIM)
 
     Harness->>Proxy: POST /openai/v1/chat/completions\nAuthorization: Bearer <APIM-API-Key>\n{"stream": true, ...}
 
