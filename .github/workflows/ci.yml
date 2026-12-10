@@ -6,19 +6,28 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test-and-scan:
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Python 3.12
+      - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: python -m pip install --upgrade pip && pip install -e ".[dev,scan]"
+        run: |
+          python -m pip install --upgrade pip setuptools
+          pip install -e ".[dev,scan]"
 
       - name: Ruff lint & security checks
         run: ruff check src tests
@@ -29,5 +38,19 @@ jobs:
       - name: Mypy static type check
         run: mypy --ignore-missing-imports src
 
-      - name: Pytest (unit + Windows DPAPI & kernel peer-SID integration)
+      - name: Pytest (unit + Windows DPAPI, NTFS ACL & peer-SID integration)
         run: pytest -v
+
+      - name: Dependency vulnerability audit
+        run: pip-audit --skip-editable
+
+      - name: PowerShell scripts parse under Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $failed = $false
+          Get-ChildItem packaging\*.ps1, scripts\*.ps1 | ForEach-Object {
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
+            if ($errors.Count) { $failed = $true; Write-Output "$($_.Name): $errors" } else { Write-Output "$($_.Name): OK" }
+          }
+          if ($failed) { exit 1 }

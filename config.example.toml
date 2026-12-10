@@ -1,6 +1,13 @@
-# Copy to:
-#   - %LOCALAPPDATA%\entragate\config.toml   (per-user override), OR
-#   - C:\ProgramData\entragate\config.toml   (shared across all Terminal Server users — no secrets stored here!)
+# Copy to ONE of:
+#   - %LOCALAPPDATA%\entragate\config.toml   (per-user; always wins)
+#   - C:\ProgramData\entragate\config.toml   (shared across all users of the machine)
+#
+# The shared file is only honoured when it is administrator-controlled: the file and its folder
+# must be owned by SYSTEM / Administrators, must not be writable by ordinary users, and the file
+# must not have more than one hard link. Create the
+# folder from an ELEVATED prompt (or deploy it with GPO/Intune). A file that fails this check is
+# ignored and `entragate status` says why. There are no secrets in this file, but it decides
+# where every user's Entra ID token is sent, so it must not be user-writable.
 
 [azure_ad]
 # Your Microsoft Entra ID Tenant ID (GUID) or "organizations"
@@ -34,6 +41,8 @@ login_timeout_seconds = 180
 # Your Azure AI Gateway runtime endpoint URL:
 #   - Dedicated Azure AI Gateway resource (https://ai.gateway.azure.com/, Microsoft.ApiManagement/aigateways)
 #   - Or Azure API Management (APIM) AI Gateway (e.g. https://your-apim-name.azure-api.net)
+# Must be a valid https:// URL with a valid host and port (plain http:// is accepted only for a
+# loopback address, for local testing). A bad value stops EntraGate with a configuration error.
 upstream_base_url = "https://your-ai-gateway-endpoint"
 
 # Header where Azure AI Gateway expects the Microsoft Entra ID JWT
@@ -79,18 +88,32 @@ trust_env_proxy = true         # Respects HTTPS_PROXY / NO_PROXY
 # MUST remain 127.0.0.1 for Windows kernel TCP peer-SID verification
 host = "127.0.0.1"
 
-# 0 = deterministic per-user port derived from Windows SID within [port_min..port_max]
+# 0 = per-user port: derived from the Windows SID within [port_min..port_max] on first use,
+#     then the port that was last used is remembered so the URL stays stable. If that port is
+#     held by something else at start-up, the proxy moves to another port in the range and logs why.
+# Non-zero = fixed port (1024-65535). The proxy never moves: if the port cannot be bound it exits
+#     with an error (`entragate serve` exits with code 1) instead of picking another port.
+# Keep the range below 49152: Windows hands out 49152-65535 to outgoing connections.
 port = 0
 port_min = 41000
-port_max = 49999
+port_max = 49151
 
 # Set true to also require the connecting process to be in the exact same RDS Session ID
 # (by default, matching Windows User SID is enforced, blocking all other Terminal Server users)
 strict_session_id = false
 
+# Web pages are never allowed to call the proxy: requests carrying an http(s) Origin header are
+# rejected. Desktop webviews with their own scheme (vscode-webview://...) are allowed. List any
+# additional origins you explicitly trust here, e.g. ["http://localhost:3000"].
+allowed_origins = []
+
 # Automatically write per-user env vars into HKCU\Environment (no admin needed)
 publish_hkcu_env = true
 
+# {url} expands to http://127.0.0.1:<port>/<private-secret>. The secret is unique per user,
+# is what authorises a local caller, and is replaced with `entragate rotate-secret` (or
+# automatically if your port was taken by a process that is not proven to be yours). It is never
+# written to the log.
 [server.env_exports]
 ENTRAGATE_URL = "{url}"
 # Uncomment whichever harnesses you want auto-pointed at this user's proxy:
@@ -101,4 +124,4 @@ ENTRAGATE_URL = "{url}"
 
 [logging]
 level = "INFO"
-# Defaults to %LOCALAPPDATA%\entragate\proxy.log
+# Defaults to %LOCALAPPDATA%\entragate\proxy.log (the URL secret is redacted from all log output)

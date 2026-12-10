@@ -5,23 +5,70 @@
 $ErrorActionPreference = "Continue"
 
 $InstallRoot = Join-Path $env:LOCALAPPDATA "entragate"
-$CliExe = Join-Path $InstallRoot "bin\entragate.exe"
-$RuntimeFile = Join-Path $InstallRoot "runtime.json"
+$BinDir = Join-Path $InstallRoot "bin"
+$CliExe = Join-Path $BinDir "entragate.exe"
+
+function Stop-EntraGateProcess {
+    param([string]$BinDir)
+    # Stop only processes whose executable lives in this user's own install folder.
+    # (A PID read from runtime.json can be stale and may since have been reused by an
+    # unrelated program, so it is never trusted as the thing to kill.)
+    $prefix = $BinDir.TrimEnd('\') + '\'
+    Get-Process -Name "entragate", "entragate-bg" -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) } |
+        ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }
+}
 
 Write-Host "Stopping entragate for current user..." -ForegroundColor Cyan
-if (Test-Path $RuntimeFile) {
-    try {
-        $rt = Get-Content $RuntimeFile -Raw | ConvertFrom-Json
-        if ($rt.pid) {
-            Stop-Process -Id ([int]$rt.pid) -Force -ErrorAction SilentlyContinue
-        }
-    } catch { }
+if (Test-Path $CliExe) {
+    & $CliExe stop   # clean shutdown; older versions do not know this command
 }
+Stop-EntraGateProcess -BinDir $BinDir
 
 if (Test-Path $CliExe) {
     & $CliExe uninstall-autostart
     & $CliExe logout
+    & $CliExe clear-env   # removes only the variables EntraGate itself published
 }
+
+function Remove-UserPathEntry {
+    param(
+        [Parameter(Mandatory = $true)][string]$Entry,
+        [string]$SubKey = 'Environment'
+    )
+    # Edits the raw HKCU Path value so other entries stay exactly as they were (%VAR%
+    # references unexpanded, order unchanged, value kind preserved). Writes nothing when our
+    # entry is not present. Returns $true if an entry was removed.
+    $norm = { param($s) $s.Trim().TrimEnd('\') }
+    $want = & $norm $Entry
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($SubKey, $true)
+    if (-not $key) { return $false }
+    try {
+        if ($null -eq $key.GetValue('Path', $null)) { return $false }
+        $raw = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $kind = $key.GetValueKind('Path')
+        $kept = New-Object System.Collections.Generic.List[string]
+        $removed = $false
+        foreach ($e in $raw.Split(';')) {
+            if ($e.Trim() -and ((& $norm $e) -ieq $want -or (& $norm ([Environment]::ExpandEnvironmentVariables($e))) -ieq $want)) {
+                $removed = $true
+            } else {
+                $kept.Add($e)
+            }
+        }
+        if (-not $removed) { return $false }
+        $key.SetValue('Path', ($kept -join ';'), $kind)
+    } finally {
+        $key.Close()
+    }
+    # A raw registry write does not notify running programs. Deleting a (non-existent) user
+    # variable makes .NET broadcast WM_SETTINGCHANGE so new terminals pick up the change.
+    [Environment]::SetEnvironmentVariable('ENTRAGATE_PATH_REFRESH', $null, 'User')
+    return $true
+}
+
+# Remove the per-user bin folder from the user PATH again
+[void](Remove-UserPathEntry -Entry $BinDir)
 
 # Remove ENTRAGATE_URL from HKCU\Environment
 [Environment]::SetEnvironmentVariable("ENTRAGATE_URL", $null, "User")

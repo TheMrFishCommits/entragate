@@ -4,23 +4,44 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import http.client
 import json
 import logging
 import sys
+import time
 from dataclasses import replace
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any
 
 from entragate import __version__
 from entragate.auth import AuthenticationError, EntraTokenProvider
-from entragate.config import ConfigError, ProxyConfig, load_config
-from entragate.proxy import run_proxy_server
+from entragate.config import (
+    ConfigError,
+    ProxyConfig,
+    discover_config_path,
+    load_config,
+    untrusted_machine_config,
+)
+from entragate.instance import (
+    PortState,
+    RunningInstance,
+    find_running_instance,
+    port_has_listener,
+    request_secret_rotation,
+    request_shutdown,
+    survey_ports,
+)
+from entragate.logsafe import install_log_protection
+from entragate.proxy import AlreadyRunningError, PortUnavailableError, run_proxy_server
 from entragate.win_env import (
-    compute_preferred_port,
+    UrlSecretError,
+    build_proxy_url,
     install_hkcu_autostart,
+    load_or_create_url_secret,
     read_runtime_info,
+    remove_published_hkcu_env_vars,
+    replace_url_secret,
+    resolve_first_choice_port,
+    start_background_proxy,
     uninstall_hkcu_autostart,
 )
 from entragate.win_peer_auth import WindowsPeerVerifier
@@ -49,16 +70,32 @@ def _configure_logging(config: ProxyConfig) -> None:
         handlers=handlers,
         force=True,
     )
+    # The private URL secret and raw malformed request lines must never reach a log.
+    install_log_protection(handlers)
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     if args.port is not None:
+        if args.port != 0 and not 1024 <= args.port <= 65535:
+            print(f"Error: --port must be 0 or in 1024..65535, got {args.port}", file=sys.stderr)
+            return 1
         config = replace(config, server=replace(config.server, port=args.port))
     if args.no_hkcu_env:
         config = replace(config, server=replace(config.server, publish_hkcu_env=False))
 
     _configure_logging(config)
+    log = logging.getLogger(__name__)
+    log.info("Using config %s", config.source_path)
+
+    # Config discovery runs before logging is set up, so repeat this warning into proxy.log.
+    ignored = untrusted_machine_config()
+    if ignored is not None:
+        log.warning(
+            "Machine-wide config %s is being IGNORED because it is not administrator-controlled (%s).",
+            ignored[0],
+            ignored[1],
+        )
 
     verifier = WindowsPeerVerifier(strict_session_id=config.server.strict_session_id)
     token_provider = EntraTokenProvider(config.azure_ad)
@@ -71,6 +108,14 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     try:
         asyncio.run(run_proxy_server(config, token_provider, verifier))
+    except AlreadyRunningError as exc:
+        log.info("%s; not starting a second copy.", exc)
+        print(f"{exc}; not starting a second copy.")
+        return 0
+    except PortUnavailableError as exc:
+        log.error("%s", exc)
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     except KeyboardInterrupt:
         return 0
     return 0
@@ -100,23 +145,21 @@ def _cmd_logout(args: argparse.Namespace) -> int:
     return 0
 
 
-def _probe_local_health(host: str, port: int) -> dict[str, Any] | None:
-    """Query local proxy /_proxy/health strictly over loopback HTTP (never arbitrary URL schemes)."""
-    if host != "127.0.0.1" or not (1 <= port <= 65535):
-        return None
-    conn = http.client.HTTPConnection(host, port, timeout=2.0)
-    try:
-        conn.request("GET", "/_proxy/health")
-        resp = conn.getresponse()
-        if resp.status == 200:
-            data = json.loads(resp.read().decode("utf-8"))
-            if isinstance(data, dict):
-                return data
-    except (OSError, http.client.HTTPException, ValueError):
-        return None
-    finally:
-        conn.close()
-    return None
+def _first_choice_port(config: ProxyConfig, user_sid: str) -> int:
+    srv = config.server
+    if srv.port != 0:
+        return srv.port
+    return resolve_first_choice_port(user_sid, srv.port_min, srv.port_max)
+
+
+def _find_own_proxy(config: ProxyConfig, user_sid: str, url_secret: str) -> RunningInstance | None:
+    """Locate this user's running proxy via the proof handshake (never sends the secret)."""
+    runtime = read_runtime_info()
+    candidates = [
+        runtime.port if runtime and runtime.host == config.server.host else None,
+        _first_choice_port(config, user_sid),
+    ]
+    return find_running_instance(config.server.host, candidates, url_secret)
 
 
 def _cmd_status(args: argparse.Namespace) -> int:
@@ -124,26 +167,26 @@ def _cmd_status(args: argparse.Namespace) -> int:
     verifier = WindowsPeerVerifier(strict_session_id=config.server.strict_session_id)
     provider = EntraTokenProvider(config.azure_ad)
     auth_status = provider.get_status()
-    runtime = read_runtime_info()
 
-    preferred_port = (
-        config.server.port
-        if config.server.port != 0
-        else compute_preferred_port(
-            verifier.expected_sid, config.server.port_min, config.server.port_max
-        )
-    )
-    live_health = _probe_local_health(runtime.host, runtime.port) if runtime else None
+    url_secret = load_or_create_url_secret()
+    usual_port = _first_choice_port(config, verifier.expected_sid)
+    live = _find_own_proxy(config, verifier.expected_sid, url_secret)
+    ignored = untrusted_machine_config()
 
     payload = {
         "version": __version__,
         "config_path": str(config.source_path) if config.source_path else None,
+        "ignored_machine_config": (
+            {"path": str(ignored[0]), "reason": ignored[1]} if ignored else None
+        ),
         "user_sid": verifier.expected_sid,
         "session_id": verifier.expected_session_id,
-        "preferred_port": preferred_port,
-        "running": live_health is not None,
-        "url": runtime.url if live_health and runtime else None,
-        "pid": runtime.pid if live_health and runtime else None,
+        "preferred_port": usual_port,
+        "running": live is not None,
+        # The address is safe to show. The full URL contains this user's private URL
+        # secret and is deliberately not part of status output (use `entragate env`).
+        "address": f"http://{live.host}:{live.port}" if live else None,
+        "pid": live.pid if live else None,
         "authenticated": auth_status.authenticated,
         "account": auth_status.username,
         "tenant_id": auth_status.tenant_id,
@@ -154,7 +197,11 @@ def _cmd_status(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
         return 0
 
-    running_str = f"YES ({payload['url']}, PID {payload['pid']})" if payload["running"] else "NO"
+    running_str = (
+        f"YES ({payload['address']}/<private-secret>, PID {payload['pid']})"
+        if payload["running"]
+        else "NO"
+    )
     auth_str = (
         f"Signed in as {payload['account'] or 'unknown'}"
         if payload["authenticated"]
@@ -162,32 +209,41 @@ def _cmd_status(args: argparse.Namespace) -> int:
     )
     print(f"entragate v{__version__}")
     print(f"  Config:         {payload['config_path']}")
+    if ignored:
+        print(f"  WARNING:        ignoring untrusted machine-wide config {ignored[0]}")
+        print(f"                  ({ignored[1]})")
     print(f"  Windows SID:    {payload['user_sid']} (Session {payload['session_id']})")
-    print(f"  Preferred Port: {payload['preferred_port']}")
+    print(f"  Usual Port:     {payload['preferred_port']}")
     print(f"  Proxy Running:  {running_str}")
     print(f"  Microsoft Auth: {auth_str}")
     print(f"  Upstream:       {payload['upstream_base_url']}")
+    if payload["running"]:
+        print("  Full URL:       run `entragate env` (the URL contains your private secret)")
+    hints = []
+    if not payload["authenticated"]:
+        hints.append("sign in with `entragate login` (or Sign-In.cmd)")
+    if not payload["running"]:
+        hints.append("start the proxy with `entragate start`")
+    if hints:
+        print("  Next step:      " + "; then ".join(hints))
     return 0
 
 
 def _cmd_env(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     runtime = read_runtime_info()
-    if runtime:
+    url_secret = load_or_create_url_secret()
+    # Trust runtime.json only if it describes the current secret: a file left behind by a
+    # crashed proxy, an older version, or from before a rotation would give a dead URL.
+    if runtime and runtime.url == build_proxy_url(runtime.host, runtime.port, url_secret):
         proxy_url = runtime.url
         port = runtime.port
         host = runtime.host
     else:
         verifier = WindowsPeerVerifier(strict_session_id=config.server.strict_session_id)
         host = config.server.host
-        port = (
-            config.server.port
-            if config.server.port != 0
-            else compute_preferred_port(
-                verifier.expected_sid, config.server.port_min, config.server.port_max
-            )
-        )
-        proxy_url = f"http://{host}:{port}"
+        port = _first_choice_port(config, verifier.expected_sid)
+        proxy_url = build_proxy_url(host, port, url_secret)
 
     exports = {
         k: v.format(url=proxy_url, port=port, host=host)
@@ -203,6 +259,138 @@ def _cmd_env(args: argparse.Namespace) -> int:
         else:
             escaped = v.replace("'", "'\"'\"'")
             print(f"export {k}='{escaped}'")
+    return 0
+
+
+def _cmd_config_path(args: argparse.Namespace) -> int:
+    """Print the config file that would be used. Exit 3 (and print nothing) if there is none."""
+    try:
+        path = discover_config_path(args.config)
+    except ConfigError:
+        return 3
+    print(path)
+    return 0
+
+
+def _cmd_rotate_secret(args: argparse.Namespace) -> int:
+    try:
+        url_secret: str | None = load_or_create_url_secret()
+    except UrlSecretError:
+        url_secret = None  # unreadable: nothing can be proven with it, only replaced
+
+    runtime = read_runtime_info()
+    host = "127.0.0.1"
+    candidates: list[int | None] = [runtime.port if runtime and runtime.host == host else None]
+    try:
+        config = load_config(args.config)
+    except ConfigError:
+        # No usable config: rely on the port a running proxy recorded for itself.
+        verifier = WindowsPeerVerifier()
+    else:
+        verifier = WindowsPeerVerifier(strict_session_id=config.server.strict_session_id)
+        candidates.append(_first_choice_port(config, verifier.expected_sid))
+
+    if url_secret is not None:
+        states = survey_ports(host, candidates, url_secret, attempts=3)
+    else:
+        states = [
+            PortState(port=port, listening=port_has_listener(host, port))
+            for port in dict.fromkeys(p for p in candidates if p is not None)
+        ]
+    live = next((s.instance for s in states if s.instance is not None), None)
+
+    if live is None and not args.force:
+        # "Could not get a proof" is not "no proxy": a proxy of yours that is hung or still
+        # starting would keep accepting the old URL. Only a port held by another user's
+        # process is known not to be yours.
+        for state in states:
+            if not state.unproven:
+                continue
+            owner = verifier.loopback_listener_owner(state.port)
+            if owner.same_user is False:
+                continue
+            print(
+                f"Something is listening on your EntraGate port {state.port}"
+                + (f" (PID {owner.pid})" if owner.pid else "")
+                + " but did not confirm that it is your proxy, so your private URL secret was "
+                "NOT changed: a running proxy would keep accepting the old URL.\n"
+                "Run `entragate stop` (or end that process), then run this command again. "
+                "To replace the stored secret anyway, add --force.",
+                file=sys.stderr,
+            )
+            return 1
+
+    if live is not None and url_secret is not None:
+        if not request_secret_rotation(live, url_secret):
+            print(
+                "The running proxy did not confirm the rotation, so it is not certain which "
+                "URL it accepts now. Run `entragate restart`, then this command again; "
+                "proxy.log has the details.",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"Rotated your private URL secret. The running proxy (PID {live.pid}) now accepts only the new URL.")
+    else:
+        replace_url_secret()
+        print("Rotated your private URL secret. The proxy uses the new URL the next time it starts.")
+    print("Open a new terminal (or run `entragate env`) for the new URL, and update any harness")
+    print("where you pasted the old one.")
+    return 0
+
+
+def _locate(args: argparse.Namespace) -> tuple[RunningInstance | None, str]:
+    config = load_config(args.config)
+    verifier = WindowsPeerVerifier(strict_session_id=config.server.strict_session_id)
+    url_secret = load_or_create_url_secret()
+    return _find_own_proxy(config, verifier.expected_sid, url_secret), url_secret
+
+
+def _wait_for(args: argparse.Namespace, *, running: bool, seconds: float) -> RunningInstance | None:
+    deadline = time.monotonic() + seconds
+    while True:
+        live, _secret = _locate(args)
+        if (live is not None) == running or time.monotonic() >= deadline:
+            return live
+        time.sleep(0.5)
+
+
+def _cmd_stop(args: argparse.Namespace) -> int:
+    live, url_secret = _locate(args)
+    if live is None:
+        print("EntraGate is not running.")
+        return 0
+    if not request_shutdown(live, url_secret) or _wait_for(args, running=False, seconds=15) is not None:
+        print(f"EntraGate (PID {live.pid}) did not stop. See proxy.log.", file=sys.stderr)
+        return 1
+    print(f"Stopped EntraGate (PID {live.pid}).")
+    return 0
+
+
+def _cmd_start(args: argparse.Namespace) -> int:
+    live, _secret = _locate(args)
+    if live is not None:
+        print(f"EntraGate is already running on http://{live.host}:{live.port} (PID {live.pid}).")
+        return 0
+    start_background_proxy(Path(args.config) if args.config else None)
+    live = _wait_for(args, running=True, seconds=30)
+    if live is None:
+        print("EntraGate did not start within 30 seconds. See proxy.log.", file=sys.stderr)
+        return 1
+    print(f"Started EntraGate on http://{live.host}:{live.port} (PID {live.pid}).")
+    return 0
+
+
+def _cmd_restart(args: argparse.Namespace) -> int:
+    code = _cmd_stop(args)
+    return code if code != 0 else _cmd_start(args)
+
+
+def _cmd_clear_env(_args: argparse.Namespace) -> int:
+    removed = remove_published_hkcu_env_vars()
+    if removed:
+        print("Removed from your user environment: " + ", ".join(removed))
+    else:
+        print("No EntraGate environment variables to remove.")
     return 0
 
 
@@ -262,6 +450,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Shell syntax (default: powershell)",
     )
     p_env.set_defaults(func=_cmd_env)
+
+    p_cfg = sub.add_parser("config-path", help="Print the config file that would be used (exit 3 if none)")
+    p_cfg.add_argument("--config", "-c", help="Path to config.toml")
+    p_cfg.set_defaults(func=_cmd_config_path)
+
+    p_rotate = sub.add_parser(
+        "rotate-secret", help="Replace your private URL secret now (old URLs stop working)"
+    )
+    p_rotate.add_argument("--config", "-c", help="Path to config.toml")
+    p_rotate.add_argument(
+        "--force",
+        action="store_true",
+        help="Replace the stored secret even if a running proxy could not be confirmed",
+    )
+    p_rotate.set_defaults(func=_cmd_rotate_secret)
+
+    for name, func, text in (
+        ("start", _cmd_start, "Start the proxy in the background (no-op if it is already running)"),
+        ("stop", _cmd_stop, "Stop your running proxy cleanly"),
+        ("restart", _cmd_restart, "Stop and start the proxy (use after editing config.toml)"),
+    ):
+        p_ctl = sub.add_parser(name, help=text)
+        p_ctl.add_argument("--config", "-c", help="Path to config.toml")
+        p_ctl.set_defaults(func=func)
+
+    p_clear = sub.add_parser(
+        "clear-env", help="Remove the HKCU environment variables EntraGate published"
+    )
+    p_clear.set_defaults(func=_cmd_clear_env)
 
     p_install = sub.add_parser("install-autostart", help="Start proxy automatically at user logon (HKCU, no admin)")
     p_install.add_argument("--config", "-c", help="Optional explicit path to config.toml")

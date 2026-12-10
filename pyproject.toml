@@ -4,12 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "entragate"
-version = "0.1.0"
+version = "0.2.0"
 description = "Per-user Windows Terminal Server local proxy for Azure AI Gateway with Entra ID JWT injection and TCP peer-SID isolation"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "aiohttp>=3.10,<4",
+    "yarl>=1.9,<2",
     "msal>=1.31,<2",
     "truststore>=0.9",
 ]

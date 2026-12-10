@@ -19,22 +19,38 @@ Running AI coding tools against an enterprise **Azure AI Gateway** (either the d
 
 3. **Zero-admin, user-space isolation beats heavy privileged services:**
    Instead of requiring IT to install and maintain a `LocalSystem` Windows Service + cross-session IPC daemon—or forcing users to embed awkward local proxy secrets into their harness API keys—EntraGate runs entirely in **user space** inside each user's own session:
-   - **OS-enforced boundary:** Every incoming loopback TCP socket is verified against the Windows kernel TCP table (`GetExtendedTcpTable` → caller PID → `OpenProcessToken` → Windows SID), so cross-user connections fail closed with `403 Forbidden`.
+   - **Two independent local gates:** Each user's proxy URL contains a **private 256-bit secret** (`http://127.0.0.1:<port>/<secret>`) that is stored DPAPI-encrypted and published only to that user's own `HKCU\Environment`; a request without it is rejected before any token is touched. In addition, every loopback connection is looked up in the Windows TCP table (`GetExtendedTcpTable` → owning PID → `OpenProcessToken` → Windows SID) and refused with `403 Forbidden` when it belongs to another user.
    - **Native session security:** Interactive Microsoft login / WAM SSO happens naturally inside the user's own desktop session, and MSAL tokens are encrypted at rest with **Windows DPAPI** under that user's own Windows credentials.
-   - **Stable & frictionless for users:** Hashing each user's Windows SID into a deterministic port (`41000–49999`) keeps GUI harness URLs stable across logins, `HKCU\Environment` publishes `ENTRAGATE_URL` without admin rights, `truststore` automatically trusts corporate Windows root CAs, and standalone `.exe` packaging + `Setup.cmd` eliminates any Python/pip setup.
+   - **Stable & frictionless for users:** Each user's port is derived from their Windows SID (`41000–49151`, below the Windows dynamic port range) and then remembered, so harness URLs stay stable across logins; `HKCU\Environment` publishes `ENTRAGATE_URL` without admin rights, `truststore` automatically trusts corporate Windows root CAs, and standalone `.exe` packaging + `Setup.cmd` eliminates any Python/pip setup.
 
 ---
 
 ## How Terminal Server Multi-User Isolation Works
 
-On a Windows Terminal Server, `127.0.0.1` is shared across all logged-in user sessions. This proxy prevents cross-user token leakage with **four layers of OS-enforced isolation**:
+On a Windows Terminal Server, `127.0.0.1` is shared across all logged-in user sessions, so a port number on its own protects nothing. A request only reaches your Entra ID token after it has passed **every** one of these checks, in this order:
 
-1. **Kernel TCP Peer-SID Verification (`win_peer_auth.py`):** On every newly accepted local TCP connection, the proxy calls Win32 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_CONNECTIONS)` → looks up the connecting socket's owning PID → opens its process token (`OpenProcessToken` + `GetTokenInformation(TokenUser)`) and verifies the caller's **Windows User SID** matches the proxy's own SID.
-   - If another user on the Terminal Server tries to connect to your port, `OpenProcess` returns `ACCESS_DENIED` (or a different SID) and the proxy **fails closed with `403 Forbidden`** and closes the connection.
-   - Optional `strict_session_id = true` also pins connections to the exact same RDS Session ID.
-2. **Exclusive Loopback Binding (`SO_EXCLUSIVEADDRUSE`):** Binds strictly to `127.0.0.1` with `SO_EXCLUSIVEADDRUSE`, preventing another user from shadow-binding/hijacking your port on Windows.
-3. **Deterministic Per-User Ports + `HKCU\Environment`:** Each user gets a stable preferred port hashed from their Windows SID (default range `41000–49999`, with automatic collision fallback) and automatically publishes `ENTRAGATE_URL` (plus any configured harness vars) to `HKCU\Environment` (per-user registry, no admin needed).
-4. **Windows DPAPI Encrypted Token Cache (`dpapi.py`):** Each user's MSAL refresh/access token cache is encrypted via `CryptProtectData` under their own Windows user credentials in `%LOCALAPPDATA%\entragate\token_cache.bin`.
+1. **TCP peer-SID check (`win_peer_auth.py`):** For each accepted connection the proxy calls Win32 `GetExtendedTcpTable(TCP_TABLE_OWNER_PID_CONNECTIONS)`, finds the PID that owns the client socket, opens its process token and compares the **Windows User SID** with its own. A mismatch (or a process it is not allowed to inspect) **fails closed with `403 Forbidden`**. Optional `strict_session_id = true` also pins callers to the same RDS session.
+   - This is **defence in depth, not the boundary**: the TCP table reports the process that *created* a socket, and process IDs are reused, so it is not a strong proof of who is using a connection.
+2. **`Host` header check:** Only `127.0.0.1:<port>` and `localhost:<port>` are accepted, which stops DNS-rebinding attacks from a browser.
+3. **`Origin` check:** Requests from web pages (`http://` / `https://` origins and `null`) are rejected, so a site open in your browser cannot drive your proxy. Desktop webviews with their own scheme (`vscode-webview://…`) are allowed; anything else can be listed in `server.allowed_origins`.
+4. **Private URL secret (`win_env.py`) — the authorisation boundary:** A random 256-bit secret is the first path segment of your URL. It is compared in constant time, stored DPAPI-encrypted in `%LOCALAPPDATA%\entragate\url_secret.bin`, published only to your own `HKCU\Environment`, redacted to `<url-secret>` in every log handler, and stripped before the request leaves the machine. `entragate rotate-secret` replaces it immediately.
+
+Supporting measures:
+
+- **Exclusive loopback binding (`SO_EXCLUSIVEADDRUSE`):** the listener binds strictly to `127.0.0.1` and cannot be shadow-bound by another user.
+- **One proxy per user, recognised without revealing the secret (`instance.py`):** the CLI and a second `serve` identify your running proxy with an HMAC-SHA256 challenge keyed by the URL secret and covering a random nonce and the port that was reached, so the secret is never sent to "whatever is listening on my port". A listener that cannot prove itself is treated as *occupied, unproven*, never as *absent*: a port is either free, proven to be your own proxy, or occupied by something unproven.
+- **Bind first, then investigate (`proxy.py`):** the proxy binds its preferred port before doing anything else. If it cannot, it checks who holds the port. If that is your own running proxy, no second one is started. Otherwise it moves to another port and logs a warning that says why (the port cannot be bound at all, it is held by another of your own programs, or it is held by a process that is not proven to be yours). Only in the last case is the **URL secret replaced**, because harnesses with a saved URL would be sending it to that process. With a fixed `server.port`, a port that cannot be bound is an error (`entragate serve` exits with code 1) instead of a silent move.
+- **Log protection (`logsafe.py`):** the URL secret is replaced with `<url-secret>` in every log handler, and aiohttp's "bad request" log line (which would contain the raw request line) is reduced to one line naming only the error type, so `proxy.log` should never contain the secret.
+- **Reserved paths:** the first path segments `_proxy` and `_entragate` belong to EntraGate and are never forwarded upstream. Dot-segment (`.` / `..`) detection also covers repeated percent-encoding, backslashes and `;parameter` suffixes.
+- **Administrator-controlled shared config only (`win_acl.py`):** `C:\ProgramData\entragate\config.toml` is used only when the file and folder are owned by SYSTEM / Administrators, are not user-writable, and the file has a single hard link; the current directory is never searched. The upstream must be `https://` with a valid host and port.
+- **DPAPI-encrypted token cache (`dpapi.py`):** each user's MSAL cache is encrypted with `CryptProtectData` under their own Windows credentials in `%LOCALAPPDATA%\entragate\token_cache.bin`.
+
+### What this does not protect against
+
+- **Administrators and SYSTEM** can read any user's memory, registry and files. No user-space design changes that.
+- **Programs running as you** can read your URL secret and your token cache, exactly as they can read your browser cookies.
+- **A process that occupies your usual port while your proxy is not running.** A harness that still has your old URL will send that process your gateway API key and your prompt. It does not receive an Entra ID token, and if it is still there when your proxy next starts (and is not proven to be one of your own programs), the URL secret it saw is retired automatically; but nothing authenticates the proxy *to the harness*. `entragate status` shows whether your own proxy is the one answering.
+- **Tampered binaries.** The build script does not code-sign the executables; sign them (and prefer an allow-listed install location) before a production roll-out.
 
 ---
 
@@ -50,7 +66,9 @@ Harnesses only know how to send a single API key, in different headers depending
 | Native APIM client | `Ocp-Apim-Subscription-Key: <key>` | `Authorization: Bearer <Entra JWT>` + `Ocp-Apim-Subscription-Key: <key>` + `api-key: <key>` |
 | Gemini / Google SDK | `x-goog-api-key: <key>` or `?key=<key>` | `Authorization: Bearer <Entra JWT>` + `Ocp-Apim-Subscription-Key: <key>` + `api-key: <key>` |
 
-Full **SSE streaming** (`text/event-stream`) is forwarded chunk-by-chunk with zero buffering. If Azure AI Gateway returns `401` due to an expired/revoked JWT, the proxy transparently forces a silent Entra ID token refresh and retries once.
+Full **SSE streaming** (`text/event-stream`) is forwarded chunk-by-chunk with zero buffering. The request path and query string are forwarded byte-for-byte (percent-encoding is never decoded and re-encoded). If Azure AI Gateway rejects the JWT with `401`, the proxy forces one silent Entra ID token refresh and replays the request once; a `401` that is about the API key (`WWW-Authenticate` without `Bearer`) is passed straight through. Forced refreshes are limited to one per 30 seconds; inside that window the request is still replayed once if a newer token is already available.
+
+If the upstream cannot be reached before any response headers were sent, the harness gets a `502` that names only the exception type (the detail goes to `proxy.log`). If the upstream stream breaks after headers were sent, the connection is aborted, so the harness sees a truncated stream rather than a clean end.
 
 ---
 
@@ -60,7 +78,9 @@ Full **SSE streaming** (`text/event-stream`) is forwarded chunk-by-chunk with ze
 
 1. Unzip `dist/entragate-windows-x64.zip`.
 2. Double-click **`Setup.cmd`** and sign in to your Microsoft account when your browser opens.
-3. Point your AI harness's base URL at `$env:ENTRAGATE_URL` and use your normal Azure AI Gateway API key.
+3. Point your AI harness's base URL at `$env:ENTRAGATE_URL` and use your normal Azure AI Gateway API key. That URL contains your private secret: treat it like a password and do not paste it into tickets or chats.
+
+Setup never overwrites a config file you already have. If the proxy does not start, Setup exits with an error and points to `%LOCALAPPDATA%\entragate\proxy.log`.
 
 See [docs/USER_SETUP_GUIDE.md](docs/USER_SETUP_GUIDE.md) for the complete end-user & IT admin guide.
 
@@ -69,6 +89,7 @@ See [docs/USER_SETUP_GUIDE.md](docs/USER_SETUP_GUIDE.md) for the complete end-us
 - **[User & IT Setup Guide](docs/USER_SETUP_GUIDE.md)** — 2-click end-user install, harness table, and 5-minute IT prep.
 - **[Software Architecture Document](docs/ARCHITECTURE.md)** — Terminal Server deployment diagram, component architecture, threat model, ADRs, and scan results.
 - **[Flows & How It Works](docs/FLOWS_AND_HOW_IT_WORKS.md)** — Sequence & state diagrams for login, SSE streaming, cross-user 403 blocking, header remapping, and token refresh.
+- **[Security controls](docs/SECURITY_CONTROLS.md)** — Security controls: each control, the threat it addresses, where it lives in code, how it is tested, and its limits — for EntraGate and for the alternative service-based design.
 
 ### Option B: Developer / Source Setup & Packaging
 
@@ -103,11 +124,16 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-package.ps1
 
 ### 3. Configure
 
-Copy `config.example.toml` to either:
-- **Shared for all Terminal Server users (recommended):** `C:\ProgramData\entragate\config.toml` (contains only public tenant/client/gateway URLs — zero secrets!)
-- **Per-user override:** `%LOCALAPPDATA%\entragate\config.toml`
+Copy `config.example.toml` to one of these locations (first match wins):
 
-Edit `tenant_id`, `client_id`, `scopes`, and `upstream_base_url`.
+1. `--config <path>` or the `ENTRAGATE_CONFIG` environment variable
+2. **Per-user:** `%LOCALAPPDATA%\entragate\config.toml`
+3. **Shared for all Terminal Server users:** `C:\ProgramData\entragate\config.toml`
+4. Next to the packaged `entragate.exe`
+
+The shared file contains no secrets, but it decides where every user's token is sent, so it is honoured **only when it is administrator-controlled**: the file and its folder must be owned by SYSTEM / Administrators and must not be writable by ordinary users, and the file must not have more than one hard link. Create the folder from an **elevated** prompt (or deploy it with GPO/Intune). By default any user can create folders under `C:\ProgramData`, so a file that fails this check is ignored, and `entragate status` reports it. `entragate config-path` prints the file that will actually be used.
+
+Edit `tenant_id`, `client_id`, `scopes`, and `upstream_base_url`. The upstream must be a valid `https://` URL with a valid host and port (plain `http://` is accepted only for a loopback address); an invalid value stops the command with a configuration error that names the setting.
 
 ### 4. Sign In & Start (Per User, No Admin Needed)
 
@@ -115,18 +141,20 @@ Edit `tenant_id`, `client_id`, `scopes`, and `upstream_base_url`.
 # Interactive Microsoft login (opens your browser once, caches refresh token encrypted with DPAPI)
 entragate login
 
-# Start the proxy (picks your stable per-user port and sets HKCU env vars)
-entragate serve
+# Start the proxy in the background (picks your stable per-user port and sets HKCU env vars)
+entragate start
 
 # Or start automatically on every Windows logon (registers HKCU\...\Run with pythonw.exe):
 entragate install-autostart
 ```
 
-To inspect your current port and sign-in status:
+To inspect your current port and sign-in status (it also tells you the next step if something is missing):
 
 ```powershell
 entragate status
 ```
+
+By default the proxy starts on your usual port. If it cannot use that port it moves to another one and says why in `proxy.log`. If you set a fixed `server.port` in `config.toml`, the proxy never moves: when that port is not available, `entragate serve` exits with code 1 and an error, and `entragate start` reports that EntraGate did not start.
 
 To load your per-user proxy URL into an already-open PowerShell terminal:
 
@@ -138,7 +166,7 @@ To load your per-user proxy URL into an already-open PowerShell terminal:
 
 ## Pointing Any Harness at the Proxy
 
-Once running, every user has their own `ENTRAGATE_URL` (e.g. `http://127.0.0.1:43821`). Point your harness's base URL at it and configure your normal Azure AI Gateway API key:
+Once running, every user has their own `ENTRAGATE_URL` of the form `http://127.0.0.1:<port>/<private-secret>` (run `entragate env` to see yours). Point your harness's base URL at it and configure your normal Azure AI Gateway API key:
 
 - **OpenAI-compatible harnesses (Codex, Cline, Roo Code, OpenCode, Aider):**
   - `OPENAI_BASE_URL = "$env:ENTRAGATE_URL/openai/v1"` (or whatever path your APIM exposes)
@@ -156,10 +184,14 @@ Once running, every user has their own `ENTRAGATE_URL` (e.g. `http://127.0.0.1:4
 
 | Command | Description |
 |---|---|
-| `entragate serve` | Run the per-user proxy on `127.0.0.1:<sid-port>` |
+| `entragate start` / `stop` / `restart` | Run the proxy in the background, stop it cleanly, or restart it (for example after editing `config.toml`). `start` does nothing if it is already running |
+| `entragate serve` | Run the per-user proxy in the foreground on `127.0.0.1:<port>` (what `start` and logon autostart launch) |
 | `entragate login [--force]` | Run Microsoft Entra ID sign-in and store DPAPI-encrypted token cache |
 | `entragate logout` | Clear cached accounts and delete DPAPI token cache |
-| `entragate status [--json]` | Show Windows SID, RDS Session ID, port, health, and signed-in account |
-| `entragate env [--shell powershell\|cmd\|sh]` | Print shell export commands for this user's proxy URL |
+| `entragate status [--json]` | Show Windows SID, RDS Session ID, usual port, whether *your* proxy is running (address and PID), and signed-in account. Neither the plain nor the `--json` output contains the URL or its secret; use `entragate env` for the URL |
+| `entragate env [--shell powershell\|cmd\|sh]` | Print shell export commands for this user's proxy URL (includes the private secret) |
+| `entragate rotate-secret [--force]` | Replace your private URL secret now; a running proxy stops accepting the old URL immediately. It fails closed: if a port of yours is occupied by something that cannot prove it is your proxy (and is not known to belong to another user), it prints that the secret was NOT changed and exits with code 1. Stop that process (or run `entragate stop`) and retry; `--force` replaces the stored secret anyway |
+| `entragate config-path` | Print the config file that will be used (exit code 0 if found, 3 if there is none) |
 | `entragate install-autostart` | Register per-user background startup in `HKCU\...\Run` |
 | `entragate uninstall-autostart` | Remove per-user startup entry |
+| `entragate clear-env` | Remove the `HKCU\Environment` variables EntraGate published (only if you have not changed them since) |
