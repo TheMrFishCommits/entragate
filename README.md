@@ -7,6 +7,24 @@ A lightweight, **zero-admin, per-user local reverse proxy** for Windows and Wind
 
 ---
 
+## Why This Approach?
+
+Running AI coding tools against an enterprise **Azure AI Gateway (APIM)** on shared **Windows Terminal Servers (RDSH / AVD multi-session)** hits three problems at once that off-the-shelf tools don't solve together:
+
+1. **Harnesses only speak API keys, while Azure AI Gateway requires Entra ID JWT + API key:**
+   Enterprise gateways typically validate a **per-user Microsoft Entra ID JWT** (`Authorization: Bearer <jwt>`) for identity, MFA/Conditional Access, per-user rate limits, and audit attribution, *alongside* an APIM subscription/API key (`Ocp-Apim-Subscription-Key` / `api-key`). Most AI harnesses (Claude Code, Codex, Cline, Roo Code, OpenCode, Aider, SDKs) only accept a single static API key—and OpenAI-compatible tools put that API key right into `Authorization: Bearer`, colliding directly with the JWT. Handling Microsoft login and header remapping in a local reverse proxy solves this **once for every harness**, without waiting for tool-specific Entra plugins.
+
+2. **A normal `localhost` proxy is unsafe on Windows Terminal Servers:**
+   On Windows, `127.0.0.1` is **machine-global**, not isolated per user or RDP session. If User A runs a standard localhost proxy on a shared port, User B collides on startup—and even if each user picks a different port, User B can connect to User A's port and silently make requests using **User A's Entra ID identity**. On Windows, binding without `SO_EXCLUSIVEADDRUSE` also allows another user to shadow-bind/hijack a port.
+
+3. **Zero-admin, user-space isolation beats heavy privileged services:**
+   Instead of requiring IT to install and maintain a `LocalSystem` Windows Service + cross-session IPC daemon—or forcing users to embed awkward local proxy secrets into their harness API keys—EntraGate runs entirely in **user space** inside each user's own session:
+   - **OS-enforced boundary:** Every incoming loopback TCP socket is verified against the Windows kernel TCP table (`GetExtendedTcpTable` → caller PID → `OpenProcessToken` → Windows SID), so cross-user connections fail closed with `403 Forbidden`.
+   - **Native session security:** Interactive Microsoft login / WAM SSO happens naturally inside the user's own desktop session, and MSAL tokens are encrypted at rest with **Windows DPAPI** under that user's own Windows credentials.
+   - **Stable & frictionless for users:** Hashing each user's Windows SID into a deterministic port (`41000–49999`) keeps GUI harness URLs stable across logins, `HKCU\Environment` publishes `ENTRAGATE_URL` without admin rights, `truststore` automatically trusts corporate Windows root CAs, and standalone `.exe` packaging + `Setup.cmd` eliminates any Python/pip setup.
+
+---
+
 ## How Terminal Server Multi-User Isolation Works
 
 On a Windows Terminal Server, `127.0.0.1` is shared across all logged-in user sessions. This proxy prevents cross-user token leakage with **four layers of OS-enforced isolation**:
