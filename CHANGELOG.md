@@ -1,5 +1,76 @@
 # Changelog
 
+## 0.3.0
+
+Control commands, request limits and build hardening. No change to your proxy URL.
+
+### Security
+- `entragate stop`, `restart` and `rotate-secret` no longer send the URL secret to the listener at
+  all. The proxy's instance proof (`GET /_entragate/proof`) now also carries a one-time challenge
+  (valid for 30 seconds, single use; it carries its own expiry, so the proxy stores nothing when it issues one). The command line repeats the proof
+  immediately before the command and authorises it with an HMAC-SHA256 over the action, the port
+  and that challenge, sent to `/_entragate/rotate-secret` or `/_entragate/shutdown`. A listener
+  that is not your proxy receives neither the secret nor a command, and a captured request can
+  be neither replayed nor used for the other action.
+- Browser-extension origins (`chrome-extension`, `moz-extension`, `safari-web-extension`,
+  `ms-browser-extension` and `extension` schemes) are refused like web pages unless the exact
+  origin is listed in `server.allowed_origins`. Other non-web schemes (desktop webviews such as
+  `vscode-webview://`) still pass that gate and still need the URL secret.
+- Request bodies are limited (see `server.max_request_body_mb` below).
+- WebSocket upgrade requests are refused explicitly before any token is fetched.
+- Build dependencies are hash-pinned (see Changed).
+
+### Added
+- `server.max_request_body_mb` (default 512; 0 = no limit). A larger request gets `413
+  request_too_large`. With a declared `Content-Length` this happens before a token is fetched; a
+  streamed body is cut off when it passes the limit.
+- CORS for allow-listed origins: for a request whose `Origin` passed all four gates, the proxy
+  answers a pre-flight (`OPTIONS` with `Access-Control-Request-Method`) itself with `204`, and adds
+  `Access-Control-Allow-Origin` (that origin, never `*`) and `Vary: Origin` to responses,
+  replacing any CORS headers sent by the upstream. Callers without an `Origin` header and refused
+  origins get no CORS headers.
+- WebSocket upgrade requests are answered `501 websocket_not_supported`. Streaming over HTTP
+  (SSE) is supported.
+- `requirements/build.lock`: hash-pinned third-party dependencies for the packaged executables.
+- If the running proxy is an older version than the command line, `stop` and `rotate-secret`
+  print a hint that names both versions.
+
+### Changed
+- `entragate stop` waits for the proxy process itself to exit, not just for the listener to
+  close: it opens a handle to the process before asking it to stop. The proxy gives in-flight
+  responses up to 30 seconds to finish; `stop` waits up to 40 seconds after the listener closes
+  and reports failure if the process is still there.
+- `scripts/build-package.ps1` installs the third-party packages from `requirements/build.lock`
+  with `pip --require-hashes` (and the project itself with `--no-deps`). It needs a `.venv` in
+  the repository root and installs the lock itself.
+- CI audits the lock file with `pip-audit` and proves in a clean virtual environment that it
+  installs with `--require-hashes` on Python 3.11-3.13.
+- Install and uninstall recognise `PATH` entries written with surrounding quotes, `%VAR%`
+  references or a trailing backslash: no duplicate entry on install, and the entry is removed on
+  uninstall. Other entries are written back unchanged.
+
+### Removed
+- The control endpoints `/<secret>/_proxy/rotate-secret` and `/<secret>/_proxy/shutdown` (they
+  now answer 404). They put the URL secret in the request path.
+
+### Behaviour changes to be aware of
+- The `/_proxy/rotate-secret` and `/_proxy/shutdown` endpoints are gone. Only the command line
+  uses the new `/_entragate/...` control endpoints, and they need a fresh challenge; scripts that
+  called the old paths must use `entragate stop` / `rotate-secret` instead.
+- Request bodies over 512 MiB are refused with `413` unless `server.max_request_body_mb` is raised
+  or set to 0.
+- Browser-extension origins are refused unless allow-listed in `server.allowed_origins`.
+- WebSocket upgrade requests get `501 websocket_not_supported`.
+- Building the packaged executables needs `.venv` and `requirements/build.lock`; the script
+  installs the lock itself and fails if a package does not match its hash.
+
+### Tests
+- The suite collects 171 tests: 170 pass and 1 is skipped when the tests are not run elevated.
+  The ACL test that used to be skipped when elevated now asserts in both cases. They use fakes,
+  local test servers and the real Win32 calls on the test machine.
+- Not tested against a real Microsoft Entra tenant, a real Azure AI Gateway, two real users on a
+  session host, or a built Setup package.
+
 ## 0.2.0
 
 Security hardening release. **Your proxy URL changes**: it now ends in a private secret
@@ -84,6 +155,6 @@ terminal; harnesses with a pasted URL need the new one from `entragate env` / `S
   file cannot be read; run `entragate rotate-secret` (or let `serve` repair it).
 
 ### Testing
-- The automated tests (154) use fakes, local test servers and the real Win32 calls on the test
+- The automated tests use fakes, local test servers and the real Win32 calls on the test
   machine. They were not run against a real Microsoft Entra tenant, a real Azure AI Gateway or a
   real multi-user Remote Desktop server.

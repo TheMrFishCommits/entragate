@@ -23,6 +23,7 @@ from entragate.config import (
 )
 from entragate.instance import (
     PortState,
+    ProcessExitWaiter,
     RunningInstance,
     find_running_instance,
     port_has_listener,
@@ -325,7 +326,7 @@ def _cmd_rotate_secret(args: argparse.Namespace) -> int:
             print(
                 "The running proxy did not confirm the rotation, so it is not certain which "
                 "URL it accepts now. Run `entragate restart`, then this command again; "
-                "proxy.log has the details.",
+                "proxy.log has the details." + _version_hint(live),
                 file=sys.stderr,
             )
             return 1
@@ -336,6 +337,19 @@ def _cmd_rotate_secret(args: argparse.Namespace) -> int:
     print("Open a new terminal (or run `entragate env`) for the new URL, and update any harness")
     print("where you pasted the old one.")
     return 0
+
+
+# A little longer than the proxy gives in-flight responses to finish (proxy.SHUTDOWN_DRAIN_SECONDS).
+STOP_EXIT_WAIT_SECONDS = 40.0
+
+
+def _version_hint(live: RunningInstance) -> str:
+    if live.version is None or live.version == __version__:
+        return ""
+    return (
+        f" The running proxy is version {live.version} and this command is {__version__}; "
+        "end that process in Task Manager (or sign out and in), then start EntraGate again."
+    )
 
 
 def _locate(args: argparse.Namespace) -> tuple[RunningInstance | None, str]:
@@ -359,9 +373,28 @@ def _cmd_stop(args: argparse.Namespace) -> int:
     if live is None:
         print("EntraGate is not running.")
         return 0
-    if not request_shutdown(live, url_secret) or _wait_for(args, running=False, seconds=15) is not None:
-        print(f"EntraGate (PID {live.pid}) did not stop. See proxy.log.", file=sys.stderr)
-        return 1
+    waiter = ProcessExitWaiter(live.pid)
+    try:
+        if (
+            not request_shutdown(live, url_secret)
+            or _wait_for(args, running=False, seconds=15) is not None
+        ):
+            print(
+                f"EntraGate (PID {live.pid}) did not stop. See proxy.log."
+                + _version_hint(live),
+                file=sys.stderr,
+            )
+            return 1
+        # The listener is closed; responses that were still streaming get time to finish.
+        if not waiter.wait(STOP_EXIT_WAIT_SECONDS):
+            print(
+                f"EntraGate (PID {live.pid}) no longer accepts requests but has not exited "
+                "yet. See proxy.log.",
+                file=sys.stderr,
+            )
+            return 1
+    finally:
+        waiter.close()
     print(f"Stopped EntraGate (PID {live.pid}).")
     return 0
 

@@ -88,6 +88,8 @@ class ServerConfig:
     strict_session_id: bool = False
     # Extra browser/webview Origin values allowed to call the proxy (see proxy._origin_allowed)
     allowed_origins: tuple[str, ...] = ()
+    # Largest request body the proxy forwards, in MiB (0 = no limit)
+    max_request_body_mb: int = 512
     publish_hkcu_env: bool = True
     env_exports: dict[str, str] = field(
         default_factory=lambda: {"ENTRAGATE_URL": "{url}"}
@@ -358,6 +360,16 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path | None = None) -
         str(o).strip().rstrip("/").lower() for o in allowed_origins_raw if str(o).strip()
     )
 
+    max_request_body_mb = srv_raw.get("max_request_body_mb", 512)
+    if (
+        isinstance(max_request_body_mb, bool)
+        or not isinstance(max_request_body_mb, int)
+        or max_request_body_mb < 0
+    ):
+        raise ConfigError(
+            "server.max_request_body_mb must be a whole number of MiB: 0 (no limit) or more"
+        )
+
     server = ServerConfig(
         host=host,
         port=port,
@@ -365,6 +377,7 @@ def parse_config_dict(raw: dict[str, Any], *, source_path: Path | None = None) -
         port_max=port_max,
         strict_session_id=bool(srv_raw.get("strict_session_id", False)),
         allowed_origins=allowed_origins,
+        max_request_body_mb=max_request_body_mb,
         publish_hkcu_env=bool(srv_raw.get("publish_hkcu_env", True)),
         env_exports=env_exports,
     )

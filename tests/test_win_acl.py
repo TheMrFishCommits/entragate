@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
+import getpass
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -10,6 +13,7 @@ import pytest
 
 from entragate.win_acl import (
     DIR_TAMPER_MASK,
+    FILE_TAMPER_MASK,
     _object_tamper_problem,
     admin_control_problem,
 )
@@ -39,13 +43,58 @@ def test_programdata_root_does_not_let_users_replace_existing_children():
     assert _object_tamper_problem(Path(os.environ["PROGRAMDATA"]), DIR_TAMPER_MASK) is None
 
 
+def _is_elevated() -> bool:
+    return bool(ctypes.windll.shell32.IsUserAnAdmin())
+
+
+def _icacls(*args: str) -> None:
+    subprocess.run(["icacls", *args], check=True, capture_output=True)  # noqa: S607
+
+
 def test_file_in_a_user_owned_folder_is_not_admin_controlled(tmp_path):
+    # tmp_path is a folder the current user controls, so the file must be rejected whether
+    # or not this process is elevated (the folder DACL alone is enough to fail it).
     target = tmp_path / "config.toml"
     target.write_text("x = 1", encoding="utf-8")
     problem = admin_control_problem(target)
-    if problem is None:
-        pytest.skip("test process creates Administrators-owned files (elevated); nothing to assert")
+    assert problem is not None
     assert "owned by" in problem or "is allowed to modify" in problem
+
+
+def test_file_created_by_a_standard_user_is_rejected_by_the_owner_check(tmp_path):
+    if _is_elevated():
+        pytest.skip("elevated: new files are owned by Administrators; covered by the DACL test below")
+    target = tmp_path / "config.toml"
+    target.write_text("x = 1", encoding="utf-8")
+    problem = _object_tamper_problem(target, FILE_TAMPER_MASK)
+    assert problem is not None
+    assert "owned by" in problem
+    assert "not by SYSTEM or Administrators" in problem
+
+
+def test_file_dacl_decides_when_owner_is_trusted(tmp_path):
+    # Needs an Administrators-owned file, which only an elevated process can produce.
+    if not _is_elevated():
+        pytest.skip("not elevated: cannot create an Administrators-owned file")
+
+    writable = tmp_path / "writable.toml"
+    writable.write_text("x = 1", encoding="utf-8")
+    _icacls(str(writable), "/setowner", "*S-1-5-32-544")
+    _icacls(str(writable), "/grant", "*S-1-1-0:(W)")  # Everyone may write
+    problem = _object_tamper_problem(writable, FILE_TAMPER_MASK)
+    assert problem is not None
+    assert "is allowed to modify it" in problem
+
+    locked = tmp_path / "locked.toml"
+    locked.write_text("x = 1", encoding="utf-8")
+    _icacls(str(locked), "/setowner", "*S-1-5-32-544")
+    # Separate steps: drop inherited entries, grant the two trusted principals, then remove
+    # any explicit entry the creating account still has (some Python versions create
+    # temporary files with one).
+    _icacls(str(locked), "/inheritance:r")
+    _icacls(str(locked), "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)")
+    _icacls(str(locked), "/remove:g", getpass.getuser())
+    assert _object_tamper_problem(locked, FILE_TAMPER_MASK) is None
 
 
 def test_missing_file_fails_closed(tmp_path):

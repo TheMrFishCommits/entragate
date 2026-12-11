@@ -47,7 +47,7 @@ sequenceDiagram
     CLI-->>User: Show Proxy Running (YES), address, and Signed-in Account
 ```
 
-If `entragate start` fails, Setup still prints the status, then exits with code 1 and a pointer to `%LOCALAPPDATA%\entragate\proxy.log`. Setup never overwrites a config file the user already has, and it edits the user `PATH` through the raw registry value so `%VAR%` entries are kept; `Uninstall.cmd` removes only the entry Setup added. Both scripts stop leftover processes by install-folder path and never by a PID taken from `runtime.json`; `Uninstall.cmd` calls `stop`, `uninstall-autostart`, `logout` and `clear-env`.
+If `entragate start` fails, Setup still prints the status, then exits with code 1 and a pointer to `%LOCALAPPDATA%\entragate\proxy.log`. Setup never overwrites a config file the user already has, and it edits the user `PATH` through the raw registry value so `%VAR%` entries are kept. An existing entry written with surrounding quotes, `%VAR%` references or a trailing backslash counts as the same entry (no duplicate on install, removed on uninstall); other entries are written back unchanged. `Uninstall.cmd` removes only the entry Setup added. Both scripts stop leftover processes by install-folder path and never by a PID taken from `runtime.json`; `Uninstall.cmd` calls `stop`, `uninstall-autostart`, `logout` and `clear-env`.
 
 ---
 
@@ -94,6 +94,17 @@ sequenceDiagram
     Proxy-->>Harness: data: [DONE] + EOF
 ```
 
+### Refusals before a token is fetched
+
+Besides the four gates, two checks run before any token is fetched or anything is sent upstream:
+
+- **WebSocket:** a request with `Upgrade: websocket` is answered `501 websocket_not_supported`. The proxy relays plain HTTP, including streaming responses (SSE), not WebSocket.
+- **Body size:** a request whose declared `Content-Length` is over `server.max_request_body_mb` (default 512 MiB; 0 = no limit) is answered `413 request_too_large` without reading the body. A streamed body with no declared length is forwarded until it passes the limit and is then cut off with the same `413`.
+
+### Browsers and CORS
+
+A request carrying an `Origin` header is refused (`403 origin_not_allowed`) when the origin is a web page (`http`, `https`, `null`) or a browser extension (`chrome-extension`, `moz-extension`, `safari-web-extension`, `ms-browser-extension`, `extension`), unless that exact origin is in `server.allowed_origins`. Other non-web schemes such as `vscode-webview://` pass this gate but still need the URL secret. For a request whose `Origin` passed all four gates, a CORS pre-flight (`OPTIONS` with `Access-Control-Request-Method`) is answered locally with `204` and never forwarded; the response carries `Access-Control-Allow-Origin` set to that origin (never `*`) and `Vary: Origin`, and replaces any CORS headers from the upstream. Callers without an `Origin` header, and refused origins, get no CORS headers.
+
 ### When the upstream fails
 
 - **Before any response headers were sent** (for example the gateway cannot be reached): the harness receives a `502` whose message names only the exception type. The detail, which can name internal hosts, is written to `proxy.log` only.
@@ -133,7 +144,7 @@ sequenceDiagram
     Note over Auth,APIM: Alice's token cache & Azure AI Gateway are NEVER contacted
 ```
 
-The peer-SID check runs first because it is cheap, but it is **not** what the design relies on: the TCP table reports the process that created a socket, and process IDs are reused. A request that somehow got past it would still be rejected with `403 url_secret_required`, because Bob does not hold Alice's 256-bit URL secret. Requests from web pages are rejected separately (`403 invalid_host` / `403 origin_not_allowed`).
+The peer-SID check runs first because it is cheap, but it is **not** what the design relies on: the TCP table reports the process that created a socket, and process IDs are reused. A request that somehow got past it would still be rejected with `403 url_secret_required`, because Bob does not hold Alice's 256-bit URL secret. Requests from web pages and browser extensions are rejected separately (`403 invalid_host` / `403 origin_not_allowed`).
 
 ---
 
@@ -252,7 +263,7 @@ The proxy binds first and investigates only if the bind fails, so there is no ga
 
 ### Three port states
 
-The CLI and a second `serve` never send the URL secret to "whatever is listening". They send a random nonce to `/_entragate/proof` and check the answer, `HMAC-SHA256(url_secret, port + nonce)`. Only a process that holds the secret can answer, and an answer relayed from a proxy on another port does not verify. A port is always in exactly one of these states:
+The CLI and a second `serve` never send the URL secret to "whatever is listening". They send a random nonce to `/_entragate/proof` and check the answer, `HMAC-SHA256(url_secret, port + nonce)`. Only a process that holds the secret can answer, and an answer relayed from a proxy on another port does not verify. The answer also carries a one-time challenge, used by the control commands described below. A port is always in exactly one of these states:
 
 | State | Meaning |
 |---|---|
@@ -268,7 +279,7 @@ The CLI and a second `serve` never send the URL secret to "whatever is listening
 flowchart TD
     R["entragate rotate-secret"] --> Survey["Check the port in runtime.json and the usual port\n(instance proof, up to 3 attempts each)"]
     Survey --> Live{"Proven own proxy found?"}
-    Live -->|"Yes"| Ask["Ask that proxy to rotate\n(sent only to the proven instance)"]
+    Live -->|"Yes"| Ask["Ask that proxy to rotate\n(proof repeated first; authorised with a MAC over action + port + challenge;\nthe URL secret is not sent)"]
     Ask -->|"Confirmed"| Done["Rotated: the running proxy accepts only the new URL"]
     Ask -->|"Not confirmed"| Unsure["Exit 1: not certain which URL it accepts.\nRun entragate restart, then retry"]
     Live -->|"No"| Unproven{"A port is occupied but unproven,\nand not known to belong to another user?"}
@@ -278,6 +289,28 @@ flowchart TD
 ```
 
 The refusal exists because a proxy of the user's own that could not answer in time would otherwise keep accepting the old URL while the stored secret changed underneath it. A listener that is known to belong to another Windows user does not block the rotation. If the stored secret file itself cannot be read, nothing can be proven, so the command refuses in the same way unless `--force` is given, and `--force` then replaces the file.
+
+### Control commands: `stop`, `restart`, `rotate-secret`
+
+These commands never put the URL secret in a request. The proxy hands out a one-time challenge together with its instance proof; the command line then proves the action with a MAC:
+
+```mermaid
+sequenceDiagram
+    participant CLI as entragate stop / rotate-secret
+    participant L as Listener on the port
+
+    CLI->>L: GET /_entragate/proof (random nonce)
+    L-->>CLI: HMAC(secret, port + nonce) + one-time challenge
+    Note over CLI: Proof invalid or no challenge:\nstop here. Nothing else is sent, the secret never leaves the process.
+    CLI->>CLI: mac = HMAC-SHA256(secret, action + port + challenge)
+    CLI->>L: POST /_entragate/shutdown or /_entragate/rotate-secret (challenge, mac)
+    L->>L: Challenge checked (issued by this process, 30 s lifetime, not used before).\nMAC compared in constant time.
+    L-->>CLI: 200 (stopping / rotated), or 403 control_proof_required
+```
+
+Because the MAC covers the action, the port and a challenge that is consumed on first use, a request captured by anything on the way cannot be replayed or used for the other action. The old `/<secret>/_proxy/rotate-secret` and `/<secret>/_proxy/shutdown` endpoints no longer exist (they answer 404).
+
+`entragate stop` opens a handle to the proxy process **before** asking it to stop. After the listener closes, the proxy gives in-flight responses up to 30 seconds to finish and exits; `stop` waits up to 40 seconds for that process to end and reports failure if it is still there. If the running proxy is an older version than the command line, `stop` and `rotate-secret` print a hint that names both versions.
 
 ### Secret file handling
 

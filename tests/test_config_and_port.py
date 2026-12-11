@@ -255,3 +255,18 @@ def test_env_export_templates_may_use_url_port_and_host():
     raw = _valid_raw()
     raw.setdefault("server", {})["env_exports"] = {"MY_URL": "{url}/v1", "MY_PORT": "{host}:{port}"}
     assert parse_config_dict(raw).server.env_exports["MY_URL"] == "{url}/v1"
+
+
+@pytest.mark.parametrize("value", [-1, True, 1.5, "512"])
+def test_request_body_limit_must_be_a_whole_non_negative_number(value):
+    raw = _valid_raw()
+    raw.setdefault("server", {})["max_request_body_mb"] = value
+    with pytest.raises(config_module.ConfigError, match="max_request_body_mb"):
+        config_module.parse_config_dict(raw)
+
+
+def test_request_body_limit_defaults_to_512_and_accepts_zero_for_no_limit():
+    assert config_module.parse_config_dict(_valid_raw()).server.max_request_body_mb == 512
+    raw = _valid_raw()
+    raw.setdefault("server", {})["max_request_body_mb"] = 0
+    assert config_module.parse_config_dict(raw).server.max_request_body_mb == 0

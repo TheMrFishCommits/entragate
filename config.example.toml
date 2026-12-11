@@ -34,7 +34,7 @@ auto_interactive_login = true
 login_timeout_seconds = 180
 
 # Optional: pre-fill the user's UPN/email on the Microsoft login screen
-# login_hint = "alice@contoso.com"
+# login_hint = "user@contoso.com"
 
 
 [gateway]
@@ -102,10 +102,19 @@ port_max = 49151
 # (by default, matching Windows User SID is enforced, blocking all other Terminal Server users)
 strict_session_id = false
 
-# Web pages are never allowed to call the proxy: requests carrying an http(s) Origin header are
-# rejected. Desktop webviews with their own scheme (vscode-webview://...) are allowed. List any
-# additional origins you explicitly trust here, e.g. ["http://localhost:3000"].
+# Web pages and browser extensions are never allowed to call the proxy: requests carrying an
+# http(s) or "null" Origin header, or the Origin of a browser extension (chrome-extension://,
+# moz-extension://, safari-web-extension://, ms-browser-extension://), are rejected. Desktop
+# webviews with their own scheme (vscode-webview://...) pass this check but still need your URL
+# secret. List any additional origins you explicitly trust here, written exactly as the browser
+# sends them, e.g. ["http://localhost:3000"]. For a listed origin the proxy answers CORS
+# pre-flight requests itself and adds Access-Control-Allow-Origin (that origin, never "*").
 allowed_origins = []
+
+# Largest request body the proxy forwards, in MiB. A larger request is refused with
+# 413 request_too_large (when the size is declared up front, before a token is fetched; a
+# streamed body is cut off when it passes the limit). 0 = no limit.
+# max_request_body_mb = 512
 
 # Automatically write per-user env vars into HKCU\Environment (no admin needed)
 publish_hkcu_env = true

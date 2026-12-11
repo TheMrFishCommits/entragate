@@ -44,6 +44,16 @@ jobs:
       - name: Dependency vulnerability audit
         run: pip-audit --skip-editable
 
+      - name: Audit the hash-pinned build lock file
+        run: pip-audit -r requirements/build.lock --require-hashes --disable-pip
+
+      - name: Build lock installs with --require-hashes in a clean venv
+        run: |
+          python -m venv .lockcheck
+          .lockcheck\Scripts\python -m pip install --require-hashes -r requirements/build.lock
+          .lockcheck\Scripts\python -m pip install --no-deps --no-build-isolation .
+          .lockcheck\Scripts\python -c "import entragate, aiohttp, msal; print('lock ok')"
+
       - name: PowerShell scripts parse under Windows PowerShell 5.1
         shell: powershell
         run: |
