@@ -13,13 +13,14 @@ Found by building the package and running the built executable.
   rejects, a scope it does not allow, a token cache that cannot be written, a sign-in window
   that timed out) are answered with `401 entra_auth_error` and say what failed, instead of a
   plain-text `500`. `serve --login-first` prints the failure and exits with code 1 instead of
-  a traceback. The text is cut to one bounded line, and an answer without a token is never
-  quoted whole.
+  a traceback. Error text, including the description Entra ID sends, is cut to one bounded
+  line; a sign-in or device-code answer without a token is never quoted whole; and the hint
+  about a proxy or sign-in page is given only for failures it can explain.
 - When nobody is signed in, a request is answered from the local token cache alone
   (`401 entra_auth_error`); Entra ID is no longer contacted first.
 
 ### Tests
-- The suite collects 181 tests: 180 pass and 1 is skipped when the tests are not run elevated.
+- The suite collects 184 tests: 183 pass and 1 is skipped when the tests are not run elevated.
 - The Windows package was built from the lock file and the built executables were exercised in
   isolation (start, status, gates, limits, rotate, restart, stop, port-in-use cases). Sign-in,
   token injection and the Setup script were not part of that run.
