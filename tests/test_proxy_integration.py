@@ -199,6 +199,7 @@ async def _start_proxy(
     url_secret: str = TEST_URL_SECRET,
     on_secret_rotated: Callable[[str], None] | None = None,
     max_request_body_mb: int = 512,
+    on_shutdown_requested: Callable[[], None] | None = None,
 ) -> tuple[web.AppRunner, str, str]:
     """Start the proxy. Returns (runner, url-with-secret, bare http://127.0.0.1:port)."""
     cfg = ProxyConfig(
@@ -223,7 +224,12 @@ async def _start_proxy(
         ),
     )
     proxy_app = EntraGateApp(
-        cfg, token_provider, verifier, url_secret=url_secret, on_secret_rotated=on_secret_rotated
+        cfg,
+        token_provider,
+        verifier,
+        url_secret=url_secret,
+        on_secret_rotated=on_secret_rotated,
+        on_shutdown_requested=on_shutdown_requested,
     )
     sock = bind_exclusive_loopback_socket("127.0.0.1", 0, fixed_port=True)
     port = sock.getsockname()[1]
@@ -957,6 +963,35 @@ async def test_control_commands_need_a_fresh_challenge_and_the_right_mac(tmp_pat
         await up_runner.cleanup()
 
 
+async def test_an_accepted_control_request_cannot_be_sent_again():
+    # shutdown leaves the secret unchanged, so the second attempt carries a MAC that is
+    # still correct: only the single-use rule can refuse it.
+    stops: list[bool] = []
+    up_runner, up_url, _received = await _start_mock_upstream()
+    px_runner, _px_url, address = await _start_proxy(
+        up_url,
+        _FakeTokenProvider(),
+        _AlwaysAllowVerifier(),
+        on_shutdown_requested=lambda: stops.append(True),
+    )
+    try:
+        async with aiohttp.ClientSession() as client:
+            url = _control_url(
+                address, TEST_URL_SECRET, "shutdown", await _challenge(client, address)
+            )
+            async with client.post(url) as resp:
+                assert resp.status == 200
+                assert await resp.json() == {"stopping": True}
+            async with client.post(url) as resp:
+                assert resp.status == 403
+                assert (await resp.json())["error"]["type"] == "control_proof_required"
+            await asyncio.sleep(0.4)  # the stop callback fires shortly after the answer
+        assert stops == [True]
+    finally:
+        await px_runner.cleanup()
+        await up_runner.cleanup()
+
+
 class _SameUserOtherSessionVerifier(_AlwaysAllowVerifier):
     """This Windows user, but refused by the peer gate (strict_session_id, other session)."""
 
@@ -969,7 +1004,6 @@ class _SameUserOtherSessionVerifier(_AlwaysAllowVerifier):
 async def test_challenges_expire_and_asking_for_more_does_not_cancel_one(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     secret = load_or_create_url_secret()
-    stopped: list[bool] = []
     up_runner, up_url, _received = await _start_mock_upstream()
     px_runner, _px_url, address = await _start_proxy(
         up_url, _FakeTokenProvider(), _AlwaysAllowVerifier(), url_secret=secret
@@ -990,7 +1024,6 @@ async def test_challenges_expire_and_asking_for_more_does_not_cancel_one(tmp_pat
             async with client.post(_control_url(address, secret, "rotate-secret", expired)) as resp:
                 assert resp.status == 403
             assert load_or_create_url_secret() == secret
-        assert stopped == []
     finally:
         await px_runner.cleanup()
         await up_runner.cleanup()

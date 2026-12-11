@@ -65,7 +65,7 @@ Control commands, request limits and build hardening. No change to your proxy UR
   installs the lock itself and fails if a package does not match its hash.
 
 ### Tests
-- The suite collects 170 tests: 169 pass and 1 is skipped when the tests are not run elevated.
+- The suite collects 171 tests: 170 pass and 1 is skipped when the tests are not run elevated.
   The ACL test that used to be skipped when elevated now asserts in both cases. They use fakes,
   local test servers and the real Win32 calls on the test machine.
 - Not tested against a real Microsoft Entra tenant, a real Azure AI Gateway, two real users on a
