@@ -335,7 +335,7 @@ whole are parse-checked, not run, in CI.
 | Upstream must be HTTPS | Yes (loopback excepted); certificate verification can be disabled with a logged warning | Yes, without exception; certificate verification cannot be disabled |
 | Secrets kept out of logs | Redaction filter, tested | Redaction filter and query-stripped log targets, tested |
 | Resource limits against other users | Other users can open a connection but are refused at the first gate, before any request body is read; the cost falls on that one user's proxy | Body cap, framing validation, client header and body deadlines, enforced agent timeout, per-user connection cap and a global cap; load is bounded, not eliminated, because the service is shared |
-| Automated tests | 171 (170 pass; 1 is skipped when not elevated), including tests that each fail if their control is removed | 119 unittest tests, plus a 157-check PowerShell self-test of the installer helpers (137 without the optional Python- and wheel-based checks); no two-user test, and the installer scripts themselves are not run |
+| Automated tests | 171 (170 pass; 1 is skipped when not elevated), including tests that each fail if their control is removed | 124 unittest tests, plus a 170-check PowerShell self-test of the installer helpers (137 without the optional Python- and wheel-based checks); no two-user test, and the installer scripts themselves are not run |
 | Installer and build | No administrator; hash-pinned build dependencies | Administrator; trusted-executable checks, protected folders with read-back verification, hash-pinned agent lock, wheel-only service environment; not run end to end |
 | Central control point for administrators | Optional machine-wide config; no central process to monitor | One service to monitor, restart and log from |
 
@@ -372,7 +372,7 @@ Specific to azure-ai-gatekeeper 0.2.0:
 
 - The installer, uninstaller and logon-task scripts have never been run end to end. They are
   parse-checked under Windows PowerShell 5.1 and PowerShell 7 in CI, and their helper
-  functions are tested against temporary folders (157 checks).
+  functions are tested against temporary folders (170 checks).
 - The native pywin32 service wrapper (the alternative to NSSM) has no automated test.
 - MSAL sign-in is not exercised by its tests or CI; a fake token provider is used.
 - Pipe-owner verification and the anonymous impersonation level are confirmed by code
