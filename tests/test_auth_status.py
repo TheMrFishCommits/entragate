@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 
+import msal
 import pytest
 import requests
 
@@ -80,6 +81,9 @@ def test_nobody_signed_in_is_answered_without_contacting_entra(tmp_path, monkeyp
     [
         requests.exceptions.ProxyError("proxy http://proxy.internal:3128 refused"),
         requests.exceptions.ConnectionError("could not resolve login host via proxy.internal"),
+        msal.exceptions.MsalServiceError(
+            "HTTP Error: 503 via proxy.internal", error=None, error_description=None
+        ),
     ],
 )
 def test_unreachable_entra_is_a_clear_error_without_the_network_detail(tmp_path, monkeypatch, failure):
@@ -125,3 +129,27 @@ def test_other_sign_in_failures_are_reported_as_what_they_are_not_as_a_network_p
         assert not isinstance(excinfo.value, EntraUnreachableError)
         assert str(failure) in str(excinfo.value)
         assert type(failure).__name__ in str(excinfo.value)
+
+
+def test_long_failure_text_is_cut_to_one_bounded_line(tmp_path, monkeypatch):
+    provider = _offline_provider(tmp_path)
+    monkeypatch.setattr(
+        provider, "_select_cached_account_offline", lambda: {"username": "alice@contoso.com"}
+    )
+
+    def _fail():
+        raise ValueError("<html>\n" + "x" * 5000)
+
+    monkeypatch.setattr(provider, "_ensure_app", _fail)
+    with pytest.raises(AuthenticationError) as excinfo:
+        provider.get_access_token_sync()
+    assert len(str(excinfo.value)) < 600
+    assert "\n" not in str(excinfo.value)
+
+
+def test_a_token_answer_without_a_token_does_not_put_the_whole_answer_in_the_error(tmp_path):
+    provider = _offline_provider(tmp_path)
+    with pytest.raises(AuthenticationError) as excinfo:
+        provider._record_result({"refresh_token": "rt-secret-value", "id_token": "id-secret-value"})
+    assert "rt-secret-value" not in str(excinfo.value)
+    assert "id-secret-value" not in str(excinfo.value)

@@ -38,15 +38,24 @@ def _as_authentication_error(exc: Exception) -> AuthenticationError:
     written, a sign-in window that timed out) is reported as what it is, so that a
     configuration mistake is not presented as a network problem.
     """
-    if isinstance(exc, requests.exceptions.RequestException):
+    # MsalServiceError is what the sign-in library raises for an HTTP 5xx answer.
+    if isinstance(exc, (requests.exceptions.RequestException, msal.exceptions.MsalServiceError)):
         # The exception text can carry proxy addresses and URLs: keep it out of the answer.
         logger.warning("Could not contact Microsoft Entra ID (%s)", type(exc).__name__)
         logger.debug("Entra ID contact failure detail", exc_info=exc)
         return EntraUnreachableError(
             "Could not contact Microsoft Entra ID. Check the network connection and try again."
         )
-    logger.warning("Entra ID sign-in failed (%s): %s", type(exc).__name__, exc)
-    return AuthenticationError(f"Entra ID sign-in failed ({type(exc).__name__}): {exc}")
+    # The text can be a whole response body: one line, bounded.
+    detail = " ".join(str(exc).split())
+    if len(detail) > 300:
+        detail = detail[:300] + "..."
+    logger.warning("Entra ID sign-in failed (%s): %s", type(exc).__name__, detail)
+    return AuthenticationError(
+        f"Entra ID sign-in failed ({type(exc).__name__}): {detail} "
+        "(If the tenant and scopes are correct, check for a proxy or sign-in page "
+        "between this computer and Microsoft Entra ID.)"
+    )
 
 
 @dataclass(frozen=True)
@@ -203,7 +212,8 @@ class EntraTokenProvider:
         token = result.get("access_token")
         if not token:
             err = result.get("error", "unknown_error")
-            desc = result.get("error_description") or str(result)
+            # Never fall back to the whole answer: it could hold other tokens.
+            desc = result.get("error_description") or f"answer had only: {sorted(result)}"
             raise AuthenticationError(f"Entra ID authentication failed ({err}): {desc}")
 
         expires_in = result.get("expires_in")
@@ -272,7 +282,9 @@ class EntraTokenProvider:
                 return self._acquire_interactive_locked(force_prompt=False)
             except AuthenticationError:
                 raise
-            except (OSError, ValueError, RuntimeError) as exc:
+            except Exception as exc:
+                # Whatever the sign-in library lets through must reach the caller as an
+                # answer, not as an unhandled error.
                 raise _as_authentication_error(exc) from exc
 
     def login_interactive_sync(self, *, force_prompt: bool = False) -> AuthStatus:
@@ -286,7 +298,9 @@ class EntraTokenProvider:
                 return self._status_snapshot()
             except AuthenticationError:
                 raise
-            except (OSError, ValueError, RuntimeError) as exc:
+            except Exception as exc:
+                # Whatever the sign-in library lets through must reach the caller as an
+                # answer, not as an unhandled error.
                 raise _as_authentication_error(exc) from exc
 
     async def get_access_token(self, *, force_refresh: bool = False) -> str:
