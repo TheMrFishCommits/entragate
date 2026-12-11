@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 
 import pytest
+import requests
 
 from entragate.auth import (
     AuthenticationError,
@@ -75,7 +76,11 @@ def test_nobody_signed_in_is_answered_without_contacting_entra(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize(
-    "failure", [OSError("proxy http://proxy.internal:3128 refused"), ValueError("authority lookup failed")]
+    "failure",
+    [
+        requests.exceptions.ProxyError("proxy http://proxy.internal:3128 refused"),
+        requests.exceptions.ConnectionError("could not resolve login host via proxy.internal"),
+    ],
 )
 def test_unreachable_entra_is_a_clear_error_without_the_network_detail(tmp_path, monkeypatch, failure):
     provider = _offline_provider(tmp_path)
@@ -92,3 +97,31 @@ def test_unreachable_entra_is_a_clear_error_without_the_network_detail(tmp_path,
             call()
         assert "proxy.internal" not in str(excinfo.value)
         assert "Could not contact Microsoft Entra ID" in str(excinfo.value)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ValueError("Unable to get authority configuration: check your tenant name"),
+        PermissionError("token cache is locked by another program"),
+        RuntimeError("sign-in window timed out"),
+    ],
+)
+def test_other_sign_in_failures_are_reported_as_what_they_are_not_as_a_network_problem(
+    tmp_path, monkeypatch, failure
+):
+    provider = _offline_provider(tmp_path)
+    monkeypatch.setattr(
+        provider, "_select_cached_account_offline", lambda: {"username": "alice@contoso.com"}
+    )
+
+    def _fail():
+        raise failure
+
+    monkeypatch.setattr(provider, "_ensure_app", _fail)
+    for call in (provider.get_access_token_sync, provider.login_interactive_sync):
+        with pytest.raises(AuthenticationError) as excinfo:
+            call()
+        assert not isinstance(excinfo.value, EntraUnreachableError)
+        assert str(failure) in str(excinfo.value)
+        assert type(failure).__name__ in str(excinfo.value)

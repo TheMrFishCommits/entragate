@@ -102,7 +102,11 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     token_provider = EntraTokenProvider(config.azure_ad)
 
     if args.login_first:
-        status = token_provider.login_interactive_sync(force_prompt=False)
+        try:
+            status = token_provider.login_interactive_sync(force_prompt=False)
+        except AuthenticationError as exc:
+            print(f"Login failed: {exc}", file=sys.stderr)
+            return 1
         logging.getLogger(__name__).info(
             "Signed in to Entra ID as %s", status.username or "unknown"
         )

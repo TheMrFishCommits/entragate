@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import msal
+import requests
 
 from entragate.config import AzureADConfig
 from entragate.dpapi import DPAPIError, protect_bytes, unprotect_bytes
@@ -29,13 +30,23 @@ class EntraUnreachableError(AuthenticationError):
     """Raised when Microsoft Entra ID could not be contacted (network, proxy, DNS, TLS)."""
 
 
-def _unreachable(exc: Exception) -> EntraUnreachableError:
-    # The exception text can carry proxy addresses and URLs: keep it out of the answer.
-    logger.warning("Could not contact Microsoft Entra ID (%s)", type(exc).__name__)
-    logger.debug("Entra ID contact failure detail", exc_info=exc)
-    return EntraUnreachableError(
-        "Could not contact Microsoft Entra ID. Check the network connection and try again."
-    )
+def _as_authentication_error(exc: Exception) -> AuthenticationError:
+    """Turn what MSAL lets through into an error the proxy and the CLI can answer with.
+
+    Only a failed HTTP exchange is called "unreachable". Anything else (a tenant or
+    authority MSAL rejects, a scope it does not allow, a token cache that cannot be
+    written, a sign-in window that timed out) is reported as what it is, so that a
+    configuration mistake is not presented as a network problem.
+    """
+    if isinstance(exc, requests.exceptions.RequestException):
+        # The exception text can carry proxy addresses and URLs: keep it out of the answer.
+        logger.warning("Could not contact Microsoft Entra ID (%s)", type(exc).__name__)
+        logger.debug("Entra ID contact failure detail", exc_info=exc)
+        return EntraUnreachableError(
+            "Could not contact Microsoft Entra ID. Check the network connection and try again."
+        )
+    logger.warning("Entra ID sign-in failed (%s): %s", type(exc).__name__, exc)
+    return AuthenticationError(f"Entra ID sign-in failed ({type(exc).__name__}): {exc}")
 
 
 @dataclass(frozen=True)
@@ -261,9 +272,8 @@ class EntraTokenProvider:
                 return self._acquire_interactive_locked(force_prompt=False)
             except AuthenticationError:
                 raise
-            except (OSError, ValueError) as exc:
-                # MSAL lets network failures (and a failed authority lookup) through as-is.
-                raise _unreachable(exc) from exc
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise _as_authentication_error(exc) from exc
 
     def login_interactive_sync(self, *, force_prompt: bool = False) -> AuthStatus:
         with self._lock:
@@ -276,8 +286,8 @@ class EntraTokenProvider:
                 return self._status_snapshot()
             except AuthenticationError:
                 raise
-            except (OSError, ValueError) as exc:
-                raise _unreachable(exc) from exc
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise _as_authentication_error(exc) from exc
 
     async def get_access_token(self, *, force_refresh: bool = False) -> str:
         return await asyncio.to_thread(

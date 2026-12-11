@@ -1250,13 +1250,18 @@ async def test_unreachable_entra_gives_503_json_and_nothing_is_forwarded():
         up_url, _UnreachableEntraProvider(), _AlwaysAllowVerifier()
     )
     try:
-        async with aiohttp.ClientSession() as client, client.post(
-            f"{px_url}/openai/v1/chat/completions",
-            headers={"Authorization": "Bearer k"},
-            json={},
-        ) as resp:
-            assert resp.status == 503
-            assert (await resp.json())["error"]["type"] == "entra_unreachable"
+        async with aiohttp.ClientSession() as client:
+            async with client.post(
+                f"{px_url}/openai/v1/chat/completions",
+                headers={"Authorization": "Bearer k"},
+                json={},
+            ) as resp:
+                assert resp.status == 503
+                assert (await resp.json())["error"]["type"] == "entra_unreachable"
+            # The sign-in endpoint answers the same way.
+            async with client.post(f"{px_url}/_proxy/login") as resp:
+                assert resp.status == 503
+                assert (await resp.json())["error"]["type"] == "entra_unreachable"
         assert received == []
     finally:
         await px_runner.cleanup()

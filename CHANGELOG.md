@@ -9,11 +9,16 @@ Found by building the package and running the built executable.
   DNS or TLS failure) is now answered with `503` and error type `entra_unreachable` in JSON.
   Before, the failure escaped as a plain-text `500` with a traceback in the log. The answer and
   the warning in the log name the kind of failure only, not proxy addresses or URLs.
+- Other sign-in failures that the sign-in library lets through (a tenant or authority it
+  rejects, a scope it does not allow, a token cache that cannot be written, a sign-in window
+  that timed out) are answered with `401 entra_auth_error` and say what failed, instead of a
+  plain-text `500`. `serve --login-first` prints the failure and exits with code 1 instead of
+  a traceback.
 - When nobody is signed in, a request is answered from the local token cache alone
   (`401 entra_auth_error`); Entra ID is no longer contacted first.
 
 ### Tests
-- The suite collects 175 tests: 174 pass and 1 is skipped when the tests are not run elevated.
+- The suite collects 178 tests: 177 pass and 1 is skipped when the tests are not run elevated.
 - The Windows package was built from the lock file and the built executables were exercised in
   isolation (start, status, gates, limits, rotate, restart, stop, port-in-use cases). Sign-in,
   token injection and the Setup script were not part of that run.
