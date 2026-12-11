@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import getpass
 import os
 import subprocess
 import sys
@@ -87,7 +88,12 @@ def test_file_dacl_decides_when_owner_is_trusted(tmp_path):
     locked = tmp_path / "locked.toml"
     locked.write_text("x = 1", encoding="utf-8")
     _icacls(str(locked), "/setowner", "*S-1-5-32-544")
-    _icacls(str(locked), "/inheritance:r", "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)")
+    # Separate steps: drop inherited entries, grant the two trusted principals, then remove
+    # any explicit entry the creating account still has (some Python versions create
+    # temporary files with one).
+    _icacls(str(locked), "/inheritance:r")
+    _icacls(str(locked), "/grant:r", "*S-1-5-18:(F)", "*S-1-5-32-544:(F)")
+    _icacls(str(locked), "/remove:g", getpass.getuser())
     assert _object_tamper_problem(locked, FILE_TAMPER_MASK) is None
 
 
