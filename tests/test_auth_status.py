@@ -143,8 +143,10 @@ def test_long_failure_text_is_cut_to_one_bounded_line(tmp_path, monkeypatch):
     monkeypatch.setattr(provider, "_ensure_app", _fail)
     with pytest.raises(AuthenticationError) as excinfo:
         provider.get_access_token_sync()
-    assert len(str(excinfo.value)) < 600
-    assert "\n" not in str(excinfo.value)
+    text = str(excinfo.value)
+    assert "\n" not in text
+    assert "<html> " + "x" * 293 + "..." in text  # 300 characters, then the mark
+    assert "x" * 294 not in text
 
 
 def test_a_token_answer_without_a_token_does_not_put_the_whole_answer_in_the_error(tmp_path):
@@ -153,3 +155,56 @@ def test_a_token_answer_without_a_token_does_not_put_the_whole_answer_in_the_err
         provider._record_result({"refresh_token": "rt-secret-value", "id_token": "id-secret-value"})
     assert "rt-secret-value" not in str(excinfo.value)
     assert "id-secret-value" not in str(excinfo.value)
+
+
+def test_entra_error_descriptions_are_one_bounded_line(tmp_path):
+    provider = _offline_provider(tmp_path)
+    description = "AADSTS70011: bad scope.\r\nTrace ID: abc\r\nCorrelation ID: def\r\n" + "y" * 1000
+    with pytest.raises(AuthenticationError) as excinfo:
+        provider._record_result({"error": "invalid_scope", "error_description": description})
+    text = str(excinfo.value)
+    assert "invalid_scope" in text
+    assert "AADSTS70011: bad scope. Trace ID: abc Correlation ID: def" in text
+    assert "\n" not in text and "\r" not in text
+    assert len(text) < 450
+
+
+def test_a_failed_device_code_start_does_not_print_its_codes(tmp_path, monkeypatch):
+    cfg = AzureADConfig(
+        tenant_id="tid",
+        client_id="cid",
+        scopes=("api://gw/.default",),
+        authority="https://login.microsoftonline.com/tid",
+        token_cache_path=tmp_path / "token_cache.bin",
+        auth_mode="device_code",
+    )
+    provider = EntraTokenProvider(cfg)
+
+    class _App:
+        def initiate_device_flow(self, scopes):
+            return {"device_code": "dc-secret-value", "interval": 5}
+
+    monkeypatch.setattr(provider, "_ensure_app", lambda: _App())
+    with pytest.raises(AuthenticationError) as excinfo:
+        provider.login_interactive_sync(force_prompt=True)
+    assert "dc-secret-value" not in str(excinfo.value)
+    assert "device_code" in str(excinfo.value)  # the key name, not its value
+
+
+def test_the_proxy_hint_is_only_given_where_it_can_apply(tmp_path, monkeypatch):
+    provider = _offline_provider(tmp_path)
+    monkeypatch.setattr(
+        provider, "_select_cached_account_offline", lambda: {"username": "alice@contoso.com"}
+    )
+    for failure, hinted in (
+        (ValueError("Unable to get authority configuration"), True),
+        (PermissionError("token cache is locked"), False),
+        (RuntimeError("sign-in window timed out"), False),
+    ):
+        def _fail(failure=failure):
+            raise failure
+
+        monkeypatch.setattr(provider, "_ensure_app", _fail)
+        with pytest.raises(AuthenticationError) as excinfo:
+            provider.get_access_token_sync()
+        assert ("check for a proxy" in str(excinfo.value)) is hinted, failure

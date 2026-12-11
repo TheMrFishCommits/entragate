@@ -30,6 +30,21 @@ class EntraUnreachableError(AuthenticationError):
     """Raised when Microsoft Entra ID could not be contacted (network, proxy, DNS, TLS)."""
 
 
+def _one_line(text: object, limit: int = 300) -> str:
+    """Collapse to one line and bound the length (the text may be a whole response body)."""
+    line = " ".join(str(text).split())
+    return line if len(line) <= limit else line[:limit] + "..."
+
+
+def _describe_failed_answer(answer: dict[str, Any]) -> str:
+    """Describe a sign-in answer that carries no token, without quoting the answer itself."""
+    description = answer.get("error_description")
+    if description:
+        return _one_line(description)
+    # Never fall back to the whole answer: it could hold codes or other tokens.
+    return "answer had only: " + ", ".join(sorted(str(key) for key in answer))
+
+
 def _as_authentication_error(exc: Exception) -> AuthenticationError:
     """Turn what MSAL lets through into an error the proxy and the CLI can answer with.
 
@@ -46,16 +61,17 @@ def _as_authentication_error(exc: Exception) -> AuthenticationError:
         return EntraUnreachableError(
             "Could not contact Microsoft Entra ID. Check the network connection and try again."
         )
-    # The text can be a whole response body: one line, bounded.
-    detail = " ".join(str(exc).split())
-    if len(detail) > 300:
-        detail = detail[:300] + "..."
+    detail = _one_line(exc)
     logger.warning("Entra ID sign-in failed (%s): %s", type(exc).__name__, detail)
-    return AuthenticationError(
-        f"Entra ID sign-in failed ({type(exc).__name__}): {detail} "
-        "(If the tenant and scopes are correct, check for a proxy or sign-in page "
-        "between this computer and Microsoft Entra ID.)"
-    )
+    message = f"Entra ID sign-in failed ({type(exc).__name__}): {detail}"
+    if isinstance(exc, ValueError):
+        # What the sign-in library raises for an answer it cannot use, which is also
+        # what a proxy or sign-in page answering in place of Entra ID produces.
+        message += (
+            " (If the tenant and scopes are correct, check for a proxy or sign-in page "
+            "between this computer and Microsoft Entra ID.)"
+        )
+    return AuthenticationError(message)
 
 
 @dataclass(frozen=True)
@@ -212,9 +228,10 @@ class EntraTokenProvider:
         token = result.get("access_token")
         if not token:
             err = result.get("error", "unknown_error")
-            # Never fall back to the whole answer: it could hold other tokens.
-            desc = result.get("error_description") or f"answer had only: {sorted(result)}"
-            raise AuthenticationError(f"Entra ID authentication failed ({err}): {desc}")
+            raise AuthenticationError(
+                f"Entra ID authentication failed ({_one_line(err, 80)}): "
+                f"{_describe_failed_answer(result)}"
+            )
 
         expires_in = result.get("expires_in")
         if isinstance(expires_in, (int, float)):
@@ -245,7 +262,7 @@ class EntraTokenProvider:
             flow = app.initiate_device_flow(scopes=scopes)
             if "user_code" not in flow:
                 raise AuthenticationError(
-                    f"Failed to initiate Microsoft device code flow: {flow.get('error_description', flow)}"
+                    f"Failed to initiate Microsoft device code flow: {_describe_failed_answer(flow)}"
                 )
             self._on_device_code_message(flow["message"])
             result = app.acquire_token_by_device_flow(flow)
