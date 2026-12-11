@@ -14,10 +14,12 @@ the PID that created a socket, which is not a strong proof of who is using it.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import logging
 import os
 import re
+import secrets
 import socket
 import ssl
 import time
@@ -40,10 +42,10 @@ from entragate.headers import (
     filter_response_headers,
 )
 from entragate.instance import (
+    CONTROL_ACTION_PATHS,
     INSTANCE_PROOF_PATH,
-    ROTATE_ENDPOINT_PATH,
-    SHUTDOWN_ENDPOINT_PATH,
     RunningInstance,
+    compute_control_mac,
     compute_instance_proof,
     inspect_port,
     is_valid_nonce,
@@ -79,6 +81,7 @@ def _request_key(name: str, value_type: type) -> Any:
 PEER_AUTH_KEY = _request_key("peer_auth", PeerAuthResult)
 LOCAL_PATH_KEY = _request_key("local_path", str)
 LOCAL_QUERY_KEY = _request_key("local_query", str)
+CORS_ORIGIN_KEY = _request_key("cors_origin", str)
 
 MANAGEMENT_PREFIX = "/_proxy"
 # First path segments that belong to EntraGate itself and are never forwarded upstream,
@@ -91,6 +94,22 @@ STARTUP_PROBE_ATTEMPTS = 3
 FORCED_REFRESH_COOLDOWN_SECONDS = 30.0
 # Host names a local harness may legitimately use to reach the loopback listener.
 LOCAL_HOST_NAMES = ("127.0.0.1", "localhost")
+# Origin schemes of browser extensions. Like web pages they are refused unless the exact
+# origin is listed in server.allowed_origins.
+BROWSER_EXTENSION_SCHEMES = frozenset(
+    {
+        "chrome-extension",
+        "moz-extension",
+        "safari-web-extension",
+        "ms-browser-extension",
+        "extension",
+    }
+)
+# One-time challenges handed out with an instance proof (see instance._control).
+CONTROL_CHALLENGE_TTL_SECONDS = 30.0
+# How long a clean stop waits for responses that are still streaming.
+SHUTDOWN_DRAIN_SECONDS = 30.0
+_CONTROL_PATH_ACTIONS = {path: action for action, path in CONTROL_ACTION_PATHS.items()}
 
 
 class AlreadyRunningError(RuntimeError):
@@ -102,6 +121,10 @@ class AlreadyRunningError(RuntimeError):
             + (f" (PID {instance.pid})" if instance.pid else "")
         )
         self.instance = instance
+
+
+class _RequestBodyTooLarge(Exception):
+    """A streamed request body went over server.max_request_body_mb."""
 
 
 class PortUnavailableError(RuntimeError):
@@ -252,6 +275,11 @@ class EntraGateApp:
         )
         self._client_session: aiohttp.ClientSession | None = None
         self._last_forced_refresh: float | None = None
+        # Challenges are self-describing (see _issue_challenge); only those already used by
+        # a holder of the secret are remembered, until they expire.
+        self._challenge_key = secrets.token_bytes(32)
+        self._used_challenges: dict[str, float] = {}
+        self._max_body_bytes = config.server.max_request_body_mb * 1024 * 1024
         self.bound_port: int | None = None
 
     def create_web_app(self) -> web.Application:
@@ -261,6 +289,7 @@ class EntraGateApp:
         )
         app.on_startup.append(self._on_startup)
         app.on_cleanup.append(self._on_cleanup)
+        app.on_response_prepare.append(self._on_response_prepare)
 
         # One catch-all route: the URL secret is checked in constant time by the gate
         # middleware (never by the router), then _handle_entry dispatches on the remainder.
@@ -290,6 +319,31 @@ class EntraGateApp:
         if self._client_session is not None:
             await self._client_session.close()
             self._client_session = None
+
+    async def _on_response_prepare(
+        self, request: web.Request, response: web.StreamResponse
+    ) -> None:
+        """Let a caller whose Origin passed every gate read the answer (CORS).
+
+        Anything the upstream said about CORS is replaced: who may call is decided here.
+        """
+        for name in {n.lower() for n in response.headers if n.lower().startswith("access-control-")}:
+            response.headers.popall(name, None)
+        origin = request.get(CORS_ORIGIN_KEY)
+        if origin is None:
+            return
+        response.headers["Access-Control-Allow-Origin"] = origin
+        if "origin" not in ",".join(response.headers.getall("Vary", [])).lower():
+            response.headers.add("Vary", "Origin")
+        requested_method = request.headers.get("Access-Control-Request-Method")
+        if request.method == "OPTIONS" and requested_method:
+            response.headers["Access-Control-Allow-Methods"] = requested_method
+            response.headers["Access-Control-Allow-Headers"] = request.headers.get(
+                "Access-Control-Request-Headers", ""
+            )
+            response.headers["Access-Control-Max-Age"] = "600"
+        else:
+            response.headers["Access-Control-Expose-Headers"] = "*"
 
     def _verify_request_peer(self, request: web.Request) -> PeerAuthResult:
         transport = request.transport
@@ -335,9 +389,9 @@ class EntraGateApp:
         """Reject browser-originated calls from web pages.
 
         Native harnesses and SDKs do not send ``Origin``. Web pages always do on
-        cross-origin requests, and sandboxed pages send ``null``. Desktop webviews that
-        use their own scheme (``vscode-webview://`` ...) are allowed; anything else must be
-        listed in ``server.allowed_origins``.
+        cross-origin requests, and sandboxed pages send ``null``. Browser extensions are
+        refused as well. Desktop webviews that use their own scheme (``vscode-webview://``
+        ...) are allowed; anything else must be listed in ``server.allowed_origins``.
         """
         normalized = origin.strip().rstrip("/").lower()
         if normalized in self._allowed_origins:
@@ -345,9 +399,10 @@ class EntraGateApp:
         if normalized == "null":
             return False
         try:
-            return urlsplit(normalized).scheme not in ("http", "https", "")
+            scheme = urlsplit(normalized).scheme
         except ValueError:
             return False  # unparseable Origin
+        return scheme not in ("http", "https", "") and scheme not in BROWSER_EXTENSION_SCHEMES
 
     @web.middleware
     async def _gate_middleware(
@@ -416,6 +471,14 @@ class EntraGateApp:
         if is_proof:
             return self._instance_proof_response(request)
 
+        control_action = (
+            _CONTROL_PATH_ACTIONS.get(request.raw_path.partition("?")[0])
+            if request.method == "POST"
+            else None
+        )
+        if control_action is not None:
+            return await self._handle_control(request, control_action, auth)
+
         target = split_local_target(request.raw_path, self._url_secret)
         if target is None:
             logger.warning(
@@ -441,6 +504,12 @@ class EntraGateApp:
         request[PEER_AUTH_KEY] = auth
         request[LOCAL_PATH_KEY] = local_path
         request[LOCAL_QUERY_KEY] = raw_query
+        if origin is not None:
+            request[CORS_ORIGIN_KEY] = origin
+            if request.method == "OPTIONS" and request.headers.get("Access-Control-Request-Method"):
+                # CORS pre-flight from an allowed origin: answered here, never forwarded.
+                # _on_response_prepare adds the grant.
+                return web.Response(status=204)
         return await handler(request)
 
     async def _handle_entry(self, request: web.Request) -> web.StreamResponse:
@@ -456,13 +525,6 @@ class EntraGateApp:
                 return await self._handle_login(request)
             if route == ("POST", f"{MANAGEMENT_PREFIX}/logout"):
                 return await self._handle_logout(request)
-            if route == ("POST", ROTATE_ENDPOINT_PATH):
-                return await self._handle_rotate_secret(request)
-            if route == ("POST", SHUTDOWN_ENDPOINT_PATH) and self._on_shutdown_requested is not None:
-                logger.info("Shutdown requested (pid=%s).", request[PEER_AUTH_KEY].peer_pid)
-                # Let this response go out before the server starts closing.
-                asyncio.get_running_loop().call_later(0.2, self._on_shutdown_requested)
-                return web.json_response({"stopping": True})
             return _error_json(404, "Unknown EntraGate management endpoint.", "not_found")
         return await self._handle_proxy(request)
 
@@ -480,6 +542,7 @@ class EntraGateApp:
             return _error_json(400, "Missing or malformed nonce.", "invalid_nonce")
         return web.json_response(
             {
+                "challenge": self._issue_challenge(),
                 # Bound to the port the caller actually reached, so a proof relayed from a
                 # proxy on some other port does not verify.
                 "proof": compute_instance_proof(self._url_secret, nonce, int(sockname[1])),
@@ -489,7 +552,79 @@ class EntraGateApp:
             headers={"Cache-Control": "no-store"},
         )
 
-    async def _handle_rotate_secret(self, request: web.Request) -> web.Response:
+    def _issue_challenge(self) -> str:
+        """A fresh one-time value that a control command must be bound to.
+
+        The challenge carries its own expiry and a tag made with a key that never leaves
+        this process, so nothing has to be stored when one is handed out: asking for many
+        of them cannot use up memory or push out a challenge someone else is about to use.
+        """
+        nonce = secrets.token_hex(16)
+        expires = format(int((time.monotonic() + CONTROL_CHALLENGE_TTL_SECONDS) * 1000), "x")
+        return nonce + self._challenge_tag(nonce, expires) + expires
+
+    def _challenge_tag(self, nonce: str, expires: str) -> str:
+        message = f"{nonce}:{expires}".encode("ascii")
+        return hmac.new(self._challenge_key, message, hashlib.sha256).hexdigest()[:32]
+
+    def _challenge_expiry(self, challenge: str) -> float | None:
+        """Expiry (monotonic milliseconds) of a challenge this process issued, else None."""
+        if not challenge.isascii() or not (65 <= len(challenge) <= 96):
+            return None
+        nonce, tag, expires = challenge[:32], challenge[32:64], challenge[64:]
+        if not hmac.compare_digest(
+            tag.encode("ascii"), self._challenge_tag(nonce, expires).encode("ascii")
+        ):
+            return None
+        return float(int(expires, 16))
+
+    async def _handle_control(
+        self, request: web.Request, action: str, auth: PeerAuthResult
+    ) -> web.Response:
+        """Rotate the secret or shut down, for a caller that proves it holds the secret.
+
+        The proof is a MAC over this action, this port and a challenge issued moments ago,
+        so the secret is not in the request and the request cannot be replayed.
+        """
+        query = dict(parse_qsl(request.raw_path.partition("?")[2]))
+        challenge = query.get("challenge", "")
+        supplied = query.get("mac", "")
+        transport = request.transport
+        sockname = transport.get_extra_info("sockname") if transport is not None else None
+        now_ms = time.monotonic() * 1000
+        expires = self._challenge_expiry(challenge)
+        valid = False
+        if (
+            expires is not None
+            and expires > now_ms
+            and challenge not in self._used_challenges
+            and sockname
+            and len(sockname) >= 2
+        ):
+            expected = compute_control_mac(self._url_secret, action, challenge, int(sockname[1]))
+            valid = hmac.compare_digest(
+                supplied.encode("utf-8", "surrogateescape"), expected.encode("ascii")
+            )
+        if not valid:
+            logger.warning("BLOCKED control request without valid proof (pid=%s).", auth.peer_pid)
+            return _error_json(
+                403, "Access denied: missing or invalid control proof.", "control_proof_required"
+            )
+        # Single use. Only a caller that holds the secret gets this far, so only such a
+        # caller can add to this table, and entries leave it when they expire.
+        for stale in [c for c, until in self._used_challenges.items() if until <= now_ms]:
+            del self._used_challenges[stale]
+        self._used_challenges[challenge] = expires if expires is not None else now_ms
+        if action == "rotate-secret":
+            return await self._handle_rotate_secret(auth.peer_pid)
+        if self._on_shutdown_requested is None:
+            return _error_json(404, "Unknown EntraGate management endpoint.", "not_found")
+        logger.info("Shutdown requested (pid=%s).", auth.peer_pid)
+        # Let this response go out before the server starts closing.
+        asyncio.get_running_loop().call_later(0.2, self._on_shutdown_requested)
+        return web.json_response({"stopping": True})
+
+    async def _handle_rotate_secret(self, peer_pid: int | None) -> web.Response:
         """Switch to a fresh URL secret right now; every previously issued URL stops working."""
         try:
             new_secret = await asyncio.to_thread(replace_url_secret)
@@ -508,7 +643,7 @@ class EntraGateApp:
                 logger.error("Secret was rotated but the new URL could not be published: %s", exc)
         logger.warning(
             "Private URL secret rotated on request (pid=%s). Previously issued URLs no longer work.",
-            request[PEER_AUTH_KEY].peer_pid,
+            peer_pid,
         )
         return web.json_response({"rotated": True, "published": published})
 
@@ -581,6 +716,31 @@ class EntraGateApp:
         local_path = request[LOCAL_PATH_KEY]
         raw_query = request[LOCAL_QUERY_KEY]
 
+        if "websocket" in request.headers.get("Upgrade", "").lower():
+            return _error_json(
+                501,
+                "EntraGate does not relay WebSocket connections. Configure the client to use "
+                "HTTP (streaming responses over HTTP are supported).",
+                "websocket_not_supported",
+            )
+
+        max_body = self._max_body_bytes
+        content_length_hdr = request.headers.get("Content-Length")
+        too_large = _error_json(
+            413,
+            f"Request body is larger than {self.config.server.max_request_body_mb} MiB "
+            "(server.max_request_body_mb in config.toml).",
+            "request_too_large",
+        )
+        if (
+            max_body
+            and content_length_hdr is not None
+            and content_length_hdr.isdigit()
+            and int(content_length_hdr) > max_body
+        ):
+            too_large.force_close()  # the body is not read
+            return too_large
+
         # 1. Fail fast if harness omitted a required API key (avoid unnecessary browser login popup)
         if self.config.gateway.require_api_key:
             try:
@@ -604,7 +764,6 @@ class EntraGateApp:
         # 3. Buffer normal-sized JSON payloads (allows clean Content-Length + single 401 JWT retry);
         #    stream huge or chunked request bodies directly to avoid high RAM usage.
         max_retryable_body = 16 * 1024 * 1024  # 16 MiB
-        content_length_hdr = request.headers.get("Content-Length")
         body_bytes: bytes | None = None
         stream_body = False
 
@@ -618,6 +777,16 @@ class EntraGateApp:
         # Set once response headers have gone to the harness; after that an error can no
         # longer be reported as a JSON body.
         started: list[web.StreamResponse] = []
+        over_limit: list[bool] = []
+
+        async def _limited_body() -> Any:
+            sent = 0
+            async for chunk in request.content.iter_any():
+                sent += len(chunk)
+                if max_body and sent > max_body:
+                    over_limit.append(True)
+                    raise _RequestBodyTooLarge
+                yield chunk
 
         async def _send_upstream(
             current_jwt: str, *, allow_retry_on_401: bool
@@ -638,7 +807,7 @@ class EntraGateApp:
             if stream_body:
                 # Avoid sending both Content-Length and Transfer-Encoding: chunked
                 req_headers = [(k, v) for k, v in req_headers if k.lower() != "content-length"]
-                data_arg = request.content.iter_any()
+                data_arg = _limited_body()
             elif body_bytes is not None:
                 data_arg = body_bytes
 
@@ -711,8 +880,16 @@ class EntraGateApp:
         except asyncio.CancelledError:
             logger.debug("Client disconnected during %s %s", request.method, local_path)
             raise
-        except (aiohttp.ClientError, ConnectionError, TimeoutError) as exc:
+        except (aiohttp.ClientError, ConnectionError, TimeoutError, _RequestBodyTooLarge) as exc:
             detail = str(exc) or type(exc).__name__
+            if over_limit and not started:
+                logger.warning(
+                    "Refused %s %s: streamed request body over the size limit.",
+                    request.method,
+                    local_path,
+                )
+                too_large.force_close()
+                return too_large
             if started:
                 # Headers are already out, so a 502 body would corrupt the stream. Whether the
                 # upstream broke or the harness left cannot be told apart reliably from the
@@ -914,7 +1091,7 @@ async def run_proxy_server(
     app = proxy.create_web_app()
 
     try:
-        runner = web.AppRunner(app, access_log=None)
+        runner = web.AppRunner(app, access_log=None, shutdown_timeout=SHUTDOWN_DRAIN_SECONDS)
         await runner.setup()
         site = web.SockSite(runner, sock)
         await site.start()

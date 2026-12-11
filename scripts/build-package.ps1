@@ -13,8 +13,26 @@ $StageDir = Join-Path $DistDir "entragate-windows-x64"
 $ZipPath = Join-Path $DistDir "entragate-windows-x64.zip"
 $EntryPoint = Join-Path $RepoRoot "src\entragate\__main__.py"
 
+$VenvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
+$LockFile = Join-Path $RepoRoot "requirements\build.lock"
+
+if (-not (Test-Path $VenvPython)) {
+    throw "Build virtual environment not found at $VenvPython. Create it with: python -m venv .venv"
+}
+if (-not (Test-Path $LockFile)) {
+    throw "Dependency lock file not found at $LockFile."
+}
+
+# Third-party packages come only from the hash-pinned lock file (any package whose hash does not
+# match, or that is not listed, fails the build); the project itself is installed without deps.
+Write-Host "Installing hash-pinned build dependencies..." -ForegroundColor Cyan
+& $VenvPython -m pip install --require-hashes -r $LockFile
+if ($LASTEXITCODE -ne 0) { throw "Installing build dependencies from requirements\build.lock failed." }
+& $VenvPython -m pip install --no-deps --no-build-isolation $RepoRoot
+if ($LASTEXITCODE -ne 0) { throw "Installing the entragate project failed." }
+
 if (-not (Test-Path $PyInstaller)) {
-    throw "PyInstaller not found at $PyInstaller. Install with: pip install pyinstaller"
+    throw "PyInstaller not found at $PyInstaller after installing requirements\build.lock."
 }
 
 Write-Host "Cleaning previous build/dist..." -ForegroundColor Cyan

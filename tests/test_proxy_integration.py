@@ -16,12 +16,18 @@ import pytest
 from aiohttp import web
 from yarl import URL
 
+import entragate.proxy as proxy_module
 from entragate.auth import AuthStatus
 from entragate.config import (
     AzureADConfig,
     GatewayConfig,
     ProxyConfig,
     ServerConfig,
+)
+from entragate.instance import (
+    CONTROL_ACTION_PATHS,
+    INSTANCE_PROOF_PATH,
+    compute_control_mac,
 )
 from entragate.proxy import (
     EntraGateApp,
@@ -192,6 +198,7 @@ async def _start_proxy(
     timeout_seconds: float = 600.0,
     url_secret: str = TEST_URL_SECRET,
     on_secret_rotated: Callable[[str], None] | None = None,
+    max_request_body_mb: int = 512,
 ) -> tuple[web.AppRunner, str, str]:
     """Start the proxy. Returns (runner, url-with-secret, bare http://127.0.0.1:port)."""
     cfg = ProxyConfig(
@@ -209,7 +216,11 @@ async def _start_proxy(
             },
             timeout_seconds=timeout_seconds,
         ),
-        server=ServerConfig(publish_hkcu_env=False, allowed_origins=allowed_origins),
+        server=ServerConfig(
+            publish_hkcu_env=False,
+            allowed_origins=allowed_origins,
+            max_request_body_mb=max_request_body_mb,
+        ),
     )
     proxy_app = EntraGateApp(
         cfg, token_provider, verifier, url_secret=url_secret, on_secret_rotated=on_secret_rotated
@@ -226,6 +237,24 @@ async def _start_proxy(
     await site.start()
     address = f"http://127.0.0.1:{port}"
     return runner, f"{address}/{url_secret}", address
+
+
+async def _challenge(client: aiohttp.ClientSession, address: str) -> str:
+    async with client.get(f"{address}{INSTANCE_PROOF_PATH}?nonce={'n' * 32}") as resp:
+        assert resp.status == 200
+        return str((await resp.json())["challenge"])
+
+
+def _control_url(address: str, secret: str, action: str, challenge: str) -> str:
+    mac = compute_control_mac(secret, action, challenge, URL(address).port or 0)
+    return f"{address}{CONTROL_ACTION_PATHS[action]}?challenge={challenge}&mac={mac}"
+
+
+@contextlib.asynccontextmanager
+async def _control(client: aiohttp.ClientSession, address: str, secret: str, action: str):
+    url = _control_url(address, secret, action, await _challenge(client, address))
+    async with client.post(url) as resp:
+        yield resp
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Uses real WindowsPeerVerifier")
@@ -856,7 +885,10 @@ async def test_rotation_succeeds_even_if_publishing_the_new_url_fails(tmp_path, 
 
     try:
         async with aiohttp.ClientSession() as client:
+            # The retired form, with the secret in the path, is no longer an endpoint.
             async with client.post(f"{px_url}/_proxy/rotate-secret") as resp:
+                assert resp.status == 404
+            async with _control(client, address, old_secret, "rotate-secret") as resp:
                 assert resp.status == 200
                 assert await resp.json() == {"rotated": True, "published": False}
 
@@ -867,6 +899,305 @@ async def test_rotation_succeeds_even_if_publishing_the_new_url_fails(tmp_path, 
             async with client.get(f"{address}/{old_secret}/_proxy/health") as resp:
                 assert resp.status == 403
         assert received == []
+    finally:
+        await px_runner.cleanup()
+        await up_runner.cleanup()
+
+
+async def test_control_commands_need_a_fresh_challenge_and_the_right_mac(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    secret = load_or_create_url_secret()
+    up_runner, up_url, received = await _start_mock_upstream()
+    px_runner, _px_url, address = await _start_proxy(
+        up_url, _FakeTokenProvider(), _AlwaysAllowVerifier(), url_secret=secret
+    )
+    rotate = CONTROL_ACTION_PATHS["rotate-secret"]
+
+    async def refused(url: str) -> None:
+        async with client.post(url) as resp:
+            assert resp.status == 403, url
+            assert (await resp.json())["error"]["type"] == "control_proof_required"
+
+    try:
+        async with aiohttp.ClientSession() as client:
+            # No proof at all, a made-up challenge, and a MAC from the wrong secret.
+            await refused(f"{address}{rotate}")
+            await refused(_control_url(address, secret, "rotate-secret", "c" * 43))
+            challenge = await _challenge(client, address)
+            await refused(_control_url(address, WRONG_URL_SECRET, "rotate-secret", challenge))
+            # A challenge that was altered (here: a later expiry) is not one the proxy issued.
+            await refused(_control_url(address, secret, "rotate-secret", challenge[:-1] + "f0"))
+
+            # A MAC made for one action does not authorise the other.
+            challenge = await _challenge(client, address)
+            shutdown_mac = compute_control_mac(
+                secret, "shutdown", challenge, URL(address).port or 0
+            )
+            await refused(f"{address}{rotate}?challenge={challenge}&mac={shutdown_mac}")
+
+            # Only POST is a control request; anything else falls through to the secret gate.
+            challenge = await _challenge(client, address)
+            async with client.get(_control_url(address, secret, "rotate-secret", challenge)) as resp:
+                assert resp.status == 403
+                assert (await resp.json())["error"]["type"] == "url_secret_required"
+
+            assert load_or_create_url_secret() == secret
+
+            # A valid request works once and cannot be replayed.
+            url = _control_url(address, secret, "rotate-secret", await _challenge(client, address))
+            async with client.post(url) as resp:
+                assert resp.status == 200
+            new_secret = load_or_create_url_secret()
+            assert new_secret != secret
+            await refused(url)
+            assert load_or_create_url_secret() == new_secret
+        assert received == []
+    finally:
+        await px_runner.cleanup()
+        await up_runner.cleanup()
+
+
+class _SameUserOtherSessionVerifier(_AlwaysAllowVerifier):
+    """This Windows user, but refused by the peer gate (strict_session_id, other session)."""
+
+    def verify_peer(self, peer_ip: str, peer_port: int, local_ip: str, local_port: int) -> PeerAuthResult:
+        return PeerAuthResult(
+            allowed=False, reason="other session", peer_pid=77, peer_sid=self.expected_sid
+        )
+
+
+async def test_challenges_expire_and_asking_for_more_does_not_cancel_one(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    secret = load_or_create_url_secret()
+    stopped: list[bool] = []
+    up_runner, up_url, _received = await _start_mock_upstream()
+    px_runner, _px_url, address = await _start_proxy(
+        up_url, _FakeTokenProvider(), _AlwaysAllowVerifier(), url_secret=secret
+    )
+    try:
+        async with aiohttp.ClientSession() as client:
+            # Many further proof requests leave an earlier challenge usable.
+            first = await _challenge(client, address)
+            for _ in range(200):
+                await _challenge(client, address)
+            async with client.post(_control_url(address, secret, "rotate-secret", first)) as resp:
+                assert resp.status == 200
+            secret = load_or_create_url_secret()
+
+            # A challenge that has passed its lifetime authorises nothing.
+            monkeypatch.setattr(proxy_module, "CONTROL_CHALLENGE_TTL_SECONDS", -1.0)
+            expired = await _challenge(client, address)
+            async with client.post(_control_url(address, secret, "rotate-secret", expired)) as resp:
+                assert resp.status == 403
+            assert load_or_create_url_secret() == secret
+        assert stopped == []
+    finally:
+        await px_runner.cleanup()
+        await up_runner.cleanup()
+
+
+async def test_control_commands_are_refused_for_a_caller_the_peer_gate_refuses(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    secret = load_or_create_url_secret()
+    up_runner, up_url, _received = await _start_mock_upstream()
+    px_runner, _px_url, address = await _start_proxy(
+        up_url, _FakeTokenProvider(), _SameUserOtherSessionVerifier(), url_secret=secret
+    )
+    try:
+        async with aiohttp.ClientSession() as client:
+            # It may learn that the proxy is running (and receives a challenge with that)...
+            challenge = await _challenge(client, address)
+            # ...but even a correctly authorised command is refused at the first gate.
+            for action in ("rotate-secret", "shutdown"):
+                async with client.post(_control_url(address, secret, action, challenge)) as resp:
+                    assert resp.status == 403
+                    assert (await resp.json())["error"]["type"] == "peer_sid_mismatch"
+        assert load_or_create_url_secret() == secret
+    finally:
+        await px_runner.cleanup()
+        await up_runner.cleanup()
+
+
+async def test_upstream_cors_headers_never_reach_the_caller():
+    async def upstream(request: web.Request) -> web.Response:
+        resp = web.json_response({"ok": True})
+        resp.headers.add("Access-Control-Allow-Origin", "*")
+        resp.headers.add("Access-Control-Allow-Origin", "https://elsewhere.example")
+        resp.headers["Access-Control-Allow-Credentials"] = "true"
+        resp.headers["Vary"] = "Origin"
+        return resp
+
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", upstream)
+    up_runner = web.AppRunner(app)
+    await up_runner.setup()
+    sock = bind_exclusive_loopback_socket("127.0.0.1", 0, fixed_port=True)
+    await web.SockSite(up_runner, sock).start()
+    up_url = f"http://127.0.0.1:{sock.getsockname()[1]}"
+    origin = "https://trusted.example"
+    px_runner, px_url, _address = await _start_proxy(
+        up_url, _FakeTokenProvider(), _AlwaysAllowVerifier(), allowed_origins=(origin,)
+    )
+    url = f"{px_url}/openai/v1/models"
+    try:
+        async with aiohttp.ClientSession() as client:
+            async with client.get(url, headers={"Authorization": "Bearer k"}) as resp:
+                assert resp.status == 200
+                assert not [h for h in resp.headers if h.lower().startswith("access-control-")]
+            async with client.get(
+                url, headers={"Authorization": "Bearer k", "Origin": origin}
+            ) as resp:
+                assert resp.status == 200
+                assert resp.headers.getall("Access-Control-Allow-Origin") == [origin]
+                assert "Access-Control-Allow-Credentials" not in resp.headers
+                assert resp.headers.getall("Vary") == ["Origin"]
+    finally:
+        await px_runner.cleanup()
+        await up_runner.cleanup()
+
+
+async def test_request_bodies_over_the_limit_are_refused():
+    up_runner, up_url, received = await _start_mock_upstream()
+    tokens = _FakeTokenProvider()
+    px_runner, px_url, _address = await _start_proxy(
+        up_url, tokens, _AlwaysAllowVerifier(), max_request_body_mb=1
+    )
+    url = f"{px_url}/openai/v1/files"
+    headers = {"Authorization": "Bearer k"}
+    big = b"x" * (2 * 1024 * 1024)
+
+    async def chunks():
+        for offset in range(0, len(big), 64 * 1024):
+            yield big[offset : offset + 64 * 1024]
+
+    try:
+        async with aiohttp.ClientSession() as client:
+            # Declared length over the limit: refused before a token is fetched.
+            async with client.post(url, data=big, headers=headers) as resp:
+                assert resp.status == 413
+                assert (await resp.json())["error"]["type"] == "request_too_large"
+            assert tokens.calls == []
+            assert received == []
+
+            # No declared length (chunked): cut off once the limit is passed.
+            try:
+                async with client.post(url, data=chunks(), headers=headers) as resp:
+                    assert resp.status == 413
+            except aiohttp.ClientError:
+                pass  # the proxy closed the connection while the client was still sending
+            assert received == []
+
+            # At or under the limit still works.
+            async with client.post(url, data=b"y" * (1024 * 1024), headers=headers) as resp:
+                assert resp.status == 200
+    finally:
+        await px_runner.cleanup()
+        await up_runner.cleanup()
+
+
+async def test_websocket_upgrade_is_refused_with_a_clear_error():
+    up_runner, up_url, received = await _start_mock_upstream()
+    tokens = _FakeTokenProvider()
+    px_runner, px_url, _address = await _start_proxy(up_url, tokens, _AlwaysAllowVerifier())
+    try:
+        async with aiohttp.ClientSession() as client, client.get(
+            f"{px_url}/openai/v1/realtime",
+            headers={
+                "Authorization": "Bearer k",
+                "Connection": "Upgrade",
+                "Upgrade": "websocket",
+                "Sec-WebSocket-Version": "13",
+                "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+            },
+        ) as resp:
+            assert resp.status == 501
+            assert (await resp.json())["error"]["type"] == "websocket_not_supported"
+        assert tokens.calls == []
+        assert received == []
+    finally:
+        await px_runner.cleanup()
+        await up_runner.cleanup()
+
+
+async def test_browser_extension_origins_are_refused_unless_allow_listed():
+    up_runner, up_url, received = await _start_mock_upstream()
+    tokens = _FakeTokenProvider()
+    listed = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+    px_runner, px_url, _address = await _start_proxy(
+        up_url, tokens, _AlwaysAllowVerifier(), allowed_origins=(listed,)
+    )
+    url = f"{px_url}/openai/v1/chat/completions"
+    try:
+        async with aiohttp.ClientSession() as client:
+            for origin in (
+                "chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba",
+                "moz-extension://0d1f6c7e-0000-4000-8000-000000000000",
+                "safari-web-extension://ABCDEF01-0000-4000-8000-000000000000",
+            ):
+                async with client.post(
+                    url, headers={"Origin": origin, "Authorization": "Bearer k"}, json={}
+                ) as resp:
+                    assert resp.status == 403, origin
+                    assert (await resp.json())["error"]["type"] == "origin_not_allowed"
+            assert tokens.calls == []
+            assert received == []
+            async with client.post(
+                url, headers={"Origin": listed, "Authorization": "Bearer k"}, json={}
+            ) as resp:
+                assert resp.status == 200
+    finally:
+        await px_runner.cleanup()
+        await up_runner.cleanup()
+
+
+async def test_cors_is_answered_only_for_origins_that_pass_every_gate():
+    up_runner, up_url, received = await _start_mock_upstream()
+    origin = "https://trusted.example"
+    px_runner, px_url, address = await _start_proxy(
+        up_url, _FakeTokenProvider(), _AlwaysAllowVerifier(), allowed_origins=(origin,)
+    )
+    url = f"{px_url}/openai/v1/chat/completions"
+    preflight = {
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization, content-type",
+    }
+    try:
+        async with aiohttp.ClientSession() as client:
+            # Pre-flight from an allowed origin: answered locally, nothing forwarded.
+            async with client.options(url, headers={"Origin": origin, **preflight}) as resp:
+                assert resp.status == 204
+                assert resp.headers["Access-Control-Allow-Origin"] == origin
+                assert resp.headers["Access-Control-Allow-Methods"] == "POST"
+                assert resp.headers["Access-Control-Allow-Headers"] == "authorization, content-type"
+            assert received == []
+
+            # The real request can be read by that origin.
+            async with client.post(
+                url, headers={"Origin": origin, "Authorization": "Bearer k"}, json={}
+            ) as resp:
+                assert resp.status == 200
+                assert resp.headers.getall("Access-Control-Allow-Origin") == [origin]
+                assert "Origin" in resp.headers.get("Vary", "")
+
+            # A web origin that is not listed gets no CORS grant, with or without the secret.
+            for target in (url, f"{address}/{WRONG_URL_SECRET}/openai/v1/chat/completions"):
+                async with client.options(
+                    target, headers={"Origin": "https://other.example", **preflight}
+                ) as resp:
+                    assert resp.status == 403
+                    assert "Access-Control-Allow-Origin" not in resp.headers
+
+            # An allowed origin without the secret gets nothing either.
+            async with client.options(
+                f"{address}/{WRONG_URL_SECRET}/x", headers={"Origin": origin, **preflight}
+            ) as resp:
+                assert resp.status == 403
+                assert "Access-Control-Allow-Origin" not in resp.headers
+
+            # Native callers (no Origin) see no CORS headers at all.
+            async with client.post(url, headers={"Authorization": "Bearer k"}, json={}) as resp:
+                assert resp.status == 200
+                assert "Access-Control-Allow-Origin" not in resp.headers
     finally:
         await px_runner.cleanup()
         await up_runner.cleanup()

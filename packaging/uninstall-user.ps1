@@ -39,7 +39,14 @@ function Remove-UserPathEntry {
     # Edits the raw HKCU Path value so other entries stay exactly as they were (%VAR%
     # references unexpanded, order unchanged, value kind preserved). Writes nothing when our
     # entry is not present. Returns $true if an entry was removed.
-    $norm = { param($s) $s.Trim().TrimEnd('\') }
+    # Comparison-only normalisation: trim, strip one pair of surrounding double quotes, expand
+    # %VAR% references, trim trailing backslashes. Never used for what gets written back.
+    $norm = {
+        param($s)
+        $t = $s.Trim()
+        if ($t.Length -ge 2 -and $t.StartsWith('"') -and $t.EndsWith('"')) { $t = $t.Substring(1, $t.Length - 2).Trim() }
+        [Environment]::ExpandEnvironmentVariables($t).Trim().TrimEnd('\')
+    }
     $want = & $norm $Entry
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($SubKey, $true)
     if (-not $key) { return $false }
@@ -50,7 +57,7 @@ function Remove-UserPathEntry {
         $kept = New-Object System.Collections.Generic.List[string]
         $removed = $false
         foreach ($e in $raw.Split(';')) {
-            if ($e.Trim() -and ((& $norm $e) -ieq $want -or (& $norm ([Environment]::ExpandEnvironmentVariables($e))) -ieq $want)) {
+            if ($e.Trim() -and ((& $norm $e) -ieq $want)) {
                 $removed = $true
             } else {
                 $kept.Add($e)

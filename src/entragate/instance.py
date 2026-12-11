@@ -21,6 +21,7 @@ import json
 import re
 import secrets
 import socket
+import sys
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -30,9 +31,14 @@ from entragate.win_env import _is_port_bindable
 from entragate.win_peer_auth import loopback_listener_pid
 
 INSTANCE_PROOF_PATH = "/_entragate/proof"
-ROTATE_ENDPOINT_PATH = "/_proxy/rotate-secret"
-SHUTDOWN_ENDPOINT_PATH = "/_proxy/shutdown"
+# Control commands. They are authorised with a MAC over a one-time challenge from the proxy,
+# so the URL secret itself never travels in a request made by the command line.
+CONTROL_ACTION_PATHS = {
+    "rotate-secret": "/_entragate/rotate-secret",
+    "shutdown": "/_entragate/shutdown",
+}
 _PROOF_CONTEXT = b"entragate:instance-proof:v2:"
+_CONTROL_CONTEXT = b"entragate:control:v1:"
 _NONCE_RE = re.compile(r"^[A-Za-z0-9_-]{22,128}$")
 _MAX_RESPONSE_BYTES = 16 * 1024
 DEFAULT_PROBE_TIMEOUT_SECONDS = 2.0
@@ -61,6 +67,51 @@ class PortState:
         return self.listening and self.instance is None
 
 
+class ProcessExitWaiter:
+    """Wait for one specific process to end.
+
+    The handle is opened before the process is asked to stop, so the wait is tied to that
+    process and not to whatever might reuse its PID afterwards.
+    """
+
+    _SYNCHRONIZE = 0x00100000
+
+    def __init__(self, pid: int | None) -> None:
+        self._handle: int | None = None
+        self._kernel32: Any = None
+        if pid is None or pid <= 0 or sys.platform != "win32":
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel32.WaitForSingleObject.restype = wintypes.DWORD
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        self._kernel32 = kernel32
+        self._handle = kernel32.OpenProcess(self._SYNCHRONIZE, False, pid) or None
+
+    @property
+    def available(self) -> bool:
+        return self._handle is not None
+
+    def wait(self, seconds: float) -> bool:
+        """True once the process has ended (or cannot be watched), False on timeout."""
+        if self._handle is None:
+            return True
+        return bool(
+            self._kernel32.WaitForSingleObject(self._handle, max(0, int(seconds * 1000))) == 0
+        )
+
+    def close(self) -> None:
+        if self._handle is not None:
+            self._kernel32.CloseHandle(self._handle)
+            self._handle = None
+
+
 def is_valid_nonce(nonce: str) -> bool:
     return bool(_NONCE_RE.fullmatch(nonce))
 
@@ -68,6 +119,19 @@ def is_valid_nonce(nonce: str) -> bool:
 def compute_instance_proof(url_secret: str, nonce: str, port: int) -> str:
     """HMAC-SHA256 over a domain-separated ``port:nonce``, keyed with the URL secret."""
     message = _PROOF_CONTEXT + str(int(port)).encode("ascii") + b":" + nonce.encode("ascii")
+    return hmac.new(url_secret.encode("ascii"), message, hashlib.sha256).hexdigest()
+
+
+def compute_control_mac(url_secret: str, action: str, challenge: str, port: int) -> str:
+    """HMAC-SHA256 that authorises one control ``action`` for one ``challenge`` on one port."""
+    message = (
+        _CONTROL_CONTEXT
+        + action.encode("ascii")
+        + b":"
+        + str(int(port)).encode("ascii")
+        + b":"
+        + challenge.encode("ascii")
+    )
     return hmac.new(url_secret.encode("ascii"), message, hashlib.sha256).hexdigest()
 
 
@@ -144,13 +208,10 @@ def _parse_json_response(buf: bytes) -> tuple[int, dict[str, Any]] | None:
     return (status, data) if isinstance(data, dict) else None
 
 
-def probe_own_instance(
-    host: str, port: int, url_secret: str, *, timeout: float = DEFAULT_PROBE_TIMEOUT_SECONDS
-) -> RunningInstance | None:
-    """Return the instance on ``host:port`` if it proves it holds ``url_secret``, else None.
-
-    The secret itself is never sent.
-    """
+def _probe(
+    host: str, port: int, url_secret: str, timeout: float
+) -> tuple[RunningInstance, str | None] | None:
+    """Proof handshake; returns the proven instance and the one-time challenge it issued."""
     nonce = secrets.token_urlsafe(32)
     result = _loopback_request("GET", host, port, f"{INSTANCE_PROOF_PATH}?nonce={nonce}", timeout)
     if result is None or result[0] != 200:
@@ -164,12 +225,25 @@ def probe_own_instance(
         return None
     pid = data.get("pid")
     version = data.get("version")
-    return RunningInstance(
+    challenge = data.get("challenge")
+    instance = RunningInstance(
         host=host,
         port=port,
         pid=pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
         version=version if isinstance(version, str) else None,
     )
+    return instance, challenge if isinstance(challenge, str) and is_valid_nonce(challenge) else None
+
+
+def probe_own_instance(
+    host: str, port: int, url_secret: str, *, timeout: float = DEFAULT_PROBE_TIMEOUT_SECONDS
+) -> RunningInstance | None:
+    """Return the instance on ``host:port`` if it proves it holds ``url_secret``, else None.
+
+    The secret itself is never sent.
+    """
+    found = _probe(host, port, url_secret, timeout)
+    return found[0] if found is not None else None
 
 
 def port_has_listener(host: str, port: int) -> bool:
@@ -247,23 +321,41 @@ def find_running_instance(
     return None
 
 
+def _control(
+    instance: RunningInstance, url_secret: str, action: str, confirm_key: str, timeout: float
+) -> bool:
+    """Run one control command against this user's proxy without ever sending the secret.
+
+    The listener first has to prove again that it holds the secret, and hands out a one-time
+    challenge with that proof. The command is then authorised with a MAC over the action,
+    the port and that challenge. A listener that is not the proxy gets no command at all,
+    and a MAC it might capture is valid for nothing else.
+    """
+    deadline = time.monotonic() + timeout
+    found = _probe(
+        instance.host, instance.port, url_secret, min(timeout, DEFAULT_PROBE_TIMEOUT_SECONDS)
+    )
+    if found is None or found[1] is None:
+        return False
+    challenge = found[1]
+    mac = compute_control_mac(url_secret, action, challenge, instance.port)
+    result = _loopback_request(
+        "POST",
+        instance.host,
+        instance.port,
+        f"{CONTROL_ACTION_PATHS[action]}?challenge={challenge}&mac={mac}",
+        max(0.5, deadline - time.monotonic()),
+    )
+    return result is not None and result[0] == 200 and result[1].get(confirm_key) is True
+
+
 def request_secret_rotation(
     instance: RunningInstance, url_secret: str, *, timeout: float = 10.0
 ) -> bool:
-    """Ask a running proxy to switch to a fresh URL secret immediately.
-
-    Only call this for an instance returned by ``probe_own_instance`` /
-    ``find_running_instance``: the current secret is part of the request path.
-    """
-    result = _loopback_request(
-        "POST", instance.host, instance.port, f"/{url_secret}{ROTATE_ENDPOINT_PATH}", timeout
-    )
-    return result is not None and result[0] == 200 and result[1].get("rotated") is True
+    """Ask this user's running proxy to switch to a fresh URL secret immediately."""
+    return _control(instance, url_secret, "rotate-secret", "rotated", timeout)
 
 
 def request_shutdown(instance: RunningInstance, url_secret: str, *, timeout: float = 10.0) -> bool:
-    """Ask a running proxy to exit cleanly. Same precondition as ``request_secret_rotation``."""
-    result = _loopback_request(
-        "POST", instance.host, instance.port, f"/{url_secret}{SHUTDOWN_ENDPOINT_PATH}", timeout
-    )
-    return result is not None and result[0] == 200 and result[1].get("stopping") is True
+    """Ask this user's running proxy to exit cleanly."""
+    return _control(instance, url_secret, "shutdown", "stopping", timeout)

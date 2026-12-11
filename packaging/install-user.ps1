@@ -86,7 +86,14 @@ function Add-UserPathEntry {
     )
     # Edits the raw HKCU Path value so %VAR% references stay unexpanded and the value kind
     # (REG_EXPAND_SZ / REG_SZ) is preserved. Returns $true if the entry was added.
-    $norm = { param($s) $s.Trim().TrimEnd('\') }
+    # Comparison-only normalisation: trim, strip one pair of surrounding double quotes, expand
+    # %VAR% references, trim trailing backslashes. Never used for what gets written back.
+    $norm = {
+        param($s)
+        $t = $s.Trim()
+        if ($t.Length -ge 2 -and $t.StartsWith('"') -and $t.EndsWith('"')) { $t = $t.Substring(1, $t.Length - 2).Trim() }
+        [Environment]::ExpandEnvironmentVariables($t).Trim().TrimEnd('\')
+    }
     $want = & $norm $Entry
     $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($SubKey, $true)
     if (-not $key) { throw "Could not open HKCU\$SubKey for writing." }
@@ -96,7 +103,7 @@ function Add-UserPathEntry {
         if ($null -ne $key.GetValue('Path', $null)) { $kind = $key.GetValueKind('Path') }
         foreach ($e in $raw.Split(';')) {
             if (-not $e.Trim()) { continue }
-            if ((& $norm $e) -ieq $want -or (& $norm ([Environment]::ExpandEnvironmentVariables($e))) -ieq $want) {
+            if ((& $norm $e) -ieq $want) {
                 return $false
             }
         }

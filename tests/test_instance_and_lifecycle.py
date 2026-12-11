@@ -20,6 +20,8 @@ from entragate.config import AzureADConfig, GatewayConfig, ProxyConfig, ServerCo
 from entragate.instance import (
     INSTANCE_PROOF_PATH,
     PortState,
+    ProcessExitWaiter,
+    RunningInstance,
     compute_instance_proof,
     find_running_instance,
     inspect_port,
@@ -73,10 +75,19 @@ def _isolated_appdata(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
 
 
+_handed_out_ports: set[int] = set()
+
+
 def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+    """A loopback port that is free right now and was not handed out before in this run."""
+    for _ in range(50):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        if port not in _handed_out_ports:
+            _handed_out_ports.add(port)
+            return port
+    raise AssertionError("no unused loopback port found")
 
 
 def _config(port: int = 0) -> ProxyConfig:
@@ -97,7 +108,7 @@ async def _running_proxy(config: ProxyConfig, verifier: WindowsPeerVerifier | No
         run_proxy_server(config, _Tokens(), verifier or _AllowVerifier(), stop_event=stop)
     )
     try:
-        for _ in range(200):
+        for _ in range(500):
             if task.done():
                 task.result()  # surface startup errors
             runtime = read_runtime_info()
@@ -271,27 +282,31 @@ async def test_rotation_takes_effect_immediately_on_the_running_proxy():
 
 
 async def test_impostor_listener_fails_the_instance_proof_and_never_sees_the_secret():
-    """find_running_instance rejects a listener that cannot produce the proof.
+    """A listener that cannot produce the proof is not accepted and is told nothing.
 
-    This does not call request_secret_rotation: that function would accept any listener's
-    ``{"rotated": true}``, and it sends the secret in its request path. What protects the
-    secret is that callers send rotation (and shutdown) requests only to an instance that
-    has passed this proof, which an impostor cannot do.
+    The control commands repeat the proof themselves and never put the secret in a request,
+    so even calling them directly against such a listener (which answers "rotated" to
+    everything) neither succeeds nor reveals the secret.
     """
     port = _free_port()
     seen: list[str] = []
     secret = load_or_create_url_secret()
+    claimed = RunningInstance(host="127.0.0.1", port=port, pid=1, version=None)
     async with _foreign_listener(port, seen):
         assert await asyncio.to_thread(find_running_instance, "127.0.0.1", [port], secret) is None
+        assert await asyncio.to_thread(request_secret_rotation, claimed, secret) is False
+        assert await asyncio.to_thread(request_shutdown, claimed, secret) is False
     assert seen  # the impostor was asked for a proof...
     assert not any(secret in path for path in seen)  # ...and never sent the secret
+    assert all(path.startswith(INSTANCE_PROOF_PATH) for path in seen)  # no command either
+    assert load_or_create_url_secret() == secret
 
 
 async def test_shutdown_request_stops_the_proxy_cleanly():
     write_last_port(_free_port())
     stop = asyncio.Event()
     task = asyncio.create_task(run_proxy_server(_config(), _Tokens(), _AllowVerifier(), stop_event=stop))
-    for _ in range(200):
+    for _ in range(500):
         runtime = read_runtime_info()
         if runtime is not None:
             break
@@ -581,3 +596,21 @@ async def test_fixed_port_with_another_users_all_address_listener_fails():
     assert "PID 456" in str(excinfo.value)
     assert load_or_create_url_secret() != old_secret
     assert read_runtime_info() is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Waits on a Windows process handle")
+def test_exit_waiter_follows_the_process_it_was_opened_for():
+    import subprocess
+
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    waiter = ProcessExitWaiter(child.pid)
+    try:
+        assert waiter.available
+        assert waiter.wait(0.1) is False  # still running
+        child.communicate(timeout=10)  # closes stdin, the child exits
+        assert waiter.wait(10) is True
+    finally:
+        waiter.close()
+        child.kill()
+    # Nothing to watch (no PID): reported as "gone" rather than blocking.
+    assert ProcessExitWaiter(None).wait(5) is True
