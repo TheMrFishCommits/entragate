@@ -33,7 +33,7 @@ from aiohttp import web
 from yarl import URL
 
 from entragate import __version__
-from entragate.auth import AuthenticationError, TokenProvider
+from entragate.auth import AuthenticationError, EntraUnreachableError, TokenProvider
 from entragate.config import ProxyConfig
 from entragate.dpapi import DPAPIError
 from entragate.headers import (
@@ -669,6 +669,8 @@ class EntraGateApp:
         force = query.get("force", "").lower() in ("1", "true", "yes")
         try:
             status = await self.token_provider.login_interactive(force_prompt=force)
+        except EntraUnreachableError as exc:
+            return _error_json(503, str(exc), "entra_unreachable")
         except AuthenticationError as exc:
             return _error_json(401, str(exc), "entra_auth_error")
         return web.json_response(
@@ -757,6 +759,8 @@ class EntraGateApp:
         # 2. Acquire per-user Entra ID JWT (silent refresh or singleflight interactive login)
         try:
             jwt_token = await self.token_provider.get_access_token()
+        except EntraUnreachableError as exc:
+            return _error_json(503, str(exc), "entra_unreachable")
         except AuthenticationError as exc:
             logger.error("Entra ID token acquisition failed: %s", exc)
             return _error_json(401, str(exc), "entra_auth_error")

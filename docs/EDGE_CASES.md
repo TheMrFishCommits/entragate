@@ -122,6 +122,8 @@ is answered locally and nothing is sent upstream.
 
 | Situation | What happens | Code | Test |
 |---|---|---|---|
+| Microsoft Entra ID cannot be reached when a token is needed (no network, a refusing proxy, DNS or TLS failure) | 503 `entra_unreachable` in JSON; nothing is forwarded. The answer and the log warning name only the kind of failure, not proxy addresses or URLs. | `auth.EntraTokenProvider.get_access_token_sync`, `proxy._handle_proxy` | `test_unreachable_entra_is_a_clear_error_without_the_network_detail`, `test_unreachable_entra_gives_503_json_and_nothing_is_forwarded` |
+| Nobody is signed in and automatic sign-in is off | 401 `entra_auth_error`, decided from the local token cache alone; Entra ID is not contacted. | `auth.EntraTokenProvider._acquire_silent_locked` | `test_nobody_signed_in_is_answered_without_contacting_entra` |
 | The upstream answers 401 because the token is stale | One forced refresh, then the request is replayed once. | `proxy._send_upstream` | `test_end_to_end_openai_anthropic_sse_and_401_retry` |
 | The upstream answers 401 because the **API key** is wrong | No refresh: a new token cannot fix it, and refreshing would hit the identity provider on every such request. | `proxy._is_token_related_401` | `test_401_for_a_bad_subscription_key_does_not_force_a_token_refresh` |
 | Many requests get a 401 at once | They share one forced refresh; further forced refreshes wait 30 seconds; requests inside that window are replayed with the newest token instead of failing. | `proxy._claim_forced_refresh` | `test_forced_token_refresh_is_rate_limited`, `test_concurrent_401s_share_one_forced_refresh_and_all_succeed` |
@@ -157,8 +159,10 @@ is answered locally and nothing is sent upstream.
 
 The automated tests and the real-process smoke run use a stand-in upstream and a stand-in
 token source. The following have not been exercised: sign-in against a real Entra ID
-tenant, a real Azure AI Gateway, two real users on one session host, and installation from
-a built package.
+tenant, a real Azure AI Gateway, two real users on one session host, and the Setup and
+Uninstall scripts of a built package. (The package itself has been built from the lock
+file and its executables run in isolation: start, status, the gates, the limits, rotate,
+restart, stop and the port-in-use cases.)
 
 ---
 

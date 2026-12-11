@@ -17,7 +17,7 @@ from aiohttp import web
 from yarl import URL
 
 import entragate.proxy as proxy_module
-from entragate.auth import AuthStatus
+from entragate.auth import AuthStatus, EntraUnreachableError
 from entragate.config import (
     AzureADConfig,
     GatewayConfig,
@@ -1231,6 +1231,33 @@ async def test_cors_is_answered_only_for_origins_that_pass_every_gate():
             async with client.post(url, headers={"Authorization": "Bearer k"}, json={}) as resp:
                 assert resp.status == 200
                 assert "Access-Control-Allow-Origin" not in resp.headers
+    finally:
+        await px_runner.cleanup()
+        await up_runner.cleanup()
+
+
+class _UnreachableEntraProvider(_FakeTokenProvider):
+    async def get_access_token(self, *, force_refresh: bool = False) -> str:
+        raise EntraUnreachableError("Could not contact Microsoft Entra ID.")
+
+    async def login_interactive(self, *, force_prompt: bool = False) -> AuthStatus:
+        raise EntraUnreachableError("Could not contact Microsoft Entra ID.")
+
+
+async def test_unreachable_entra_gives_503_json_and_nothing_is_forwarded():
+    up_runner, up_url, received = await _start_mock_upstream()
+    px_runner, px_url, _address = await _start_proxy(
+        up_url, _UnreachableEntraProvider(), _AlwaysAllowVerifier()
+    )
+    try:
+        async with aiohttp.ClientSession() as client, client.post(
+            f"{px_url}/openai/v1/chat/completions",
+            headers={"Authorization": "Bearer k"},
+            json={},
+        ) as resp:
+            assert resp.status == 503
+            assert (await resp.json())["error"]["type"] == "entra_unreachable"
+        assert received == []
     finally:
         await px_runner.cleanup()
         await up_runner.cleanup()
