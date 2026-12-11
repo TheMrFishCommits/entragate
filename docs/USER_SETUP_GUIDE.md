@@ -124,6 +124,7 @@ Deploy it in **either** of two ways:
 |---|---|
 | Harness gets `401 missing_api_key` | Configure your Azure AI Gateway / APIM API key in the harness's API Key field. |
 | Harness gets `401 entra_auth_error` | Double-click **`Sign-In.cmd`** to refresh your Microsoft sign-in. |
+| Harness gets `503 entra_unreachable` | Microsoft Entra ID could not be contacted. Check the network connection (VPN, proxy) and try again. |
 | Harness gets `403 peer_sid_mismatch` | You are pointing at **another user's** port on the Terminal Server! Run **`Status.cmd`** to get *your own* URL. |
 | Harness gets `403 url_secret_required` | The base URL is missing your private secret or has an old one (for example after `rotate-secret`, or after your port changed). Copy the current URL from **`Status.cmd`**. |
 | Harness gets `403 origin_not_allowed` / `403 invalid_host` | The request came from a web page or a browser extension, or used an unexpected host name. Use the `http://127.0.0.1:<port>/...` URL from a desktop tool; a trusted local web app or extension can be allow-listed with its exact origin in `server.allowed_origins` (EntraGate then also answers its CORS pre-flight requests). |

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 import msal
+import requests
 
 from entragate.config import AzureADConfig
 from entragate.dpapi import DPAPIError, protect_bytes, unprotect_bytes
@@ -23,6 +24,29 @@ logger = logging.getLogger(__name__)
 
 class AuthenticationError(RuntimeError):
     """Raised when an Entra ID JWT cannot be acquired."""
+
+
+class EntraUnreachableError(AuthenticationError):
+    """Raised when Microsoft Entra ID could not be contacted (network, proxy, DNS, TLS)."""
+
+
+def _as_authentication_error(exc: Exception) -> AuthenticationError:
+    """Turn what MSAL lets through into an error the proxy and the CLI can answer with.
+
+    Only a failed HTTP exchange is called "unreachable". Anything else (a tenant or
+    authority MSAL rejects, a scope it does not allow, a token cache that cannot be
+    written, a sign-in window that timed out) is reported as what it is, so that a
+    configuration mistake is not presented as a network problem.
+    """
+    if isinstance(exc, requests.exceptions.RequestException):
+        # The exception text can carry proxy addresses and URLs: keep it out of the answer.
+        logger.warning("Could not contact Microsoft Entra ID (%s)", type(exc).__name__)
+        logger.debug("Entra ID contact failure detail", exc_info=exc)
+        return EntraUnreachableError(
+            "Could not contact Microsoft Entra ID. Check the network connection and try again."
+        )
+    logger.warning("Entra ID sign-in failed (%s): %s", type(exc).__name__, exc)
+    return AuthenticationError(f"Entra ID sign-in failed ({type(exc).__name__}): {exc}")
 
 
 @dataclass(frozen=True)
@@ -188,6 +212,9 @@ class EntraTokenProvider:
         return str(token)
 
     def _acquire_silent_locked(self, *, force_refresh: bool = False) -> str | None:
+        # Nobody is signed in: answer from the local cache, without contacting Entra ID.
+        if self._select_cached_account_offline() is None:
+            return None
         account = self._select_account()
         if not account:
             return None
@@ -232,25 +259,35 @@ class EntraTokenProvider:
     def get_access_token_sync(self, *, force_refresh: bool = False) -> str:
         """Synchronously get a valid Entra ID JWT, refreshing or logging in with singleflight locking."""
         with self._lock:
-            token = self._acquire_silent_locked(force_refresh=force_refresh)
-            if token:
-                return token
+            try:
+                token = self._acquire_silent_locked(force_refresh=force_refresh)
+                if token:
+                    return token
 
-            if not self.config.auto_interactive_login:
-                raise AuthenticationError(
-                    "No cached Microsoft Entra ID session. Run `entragate login` first."
-                )
+                if not self.config.auto_interactive_login:
+                    raise AuthenticationError(
+                        "No cached Microsoft Entra ID session. Run `entragate login` first."
+                    )
 
-            return self._acquire_interactive_locked(force_prompt=False)
+                return self._acquire_interactive_locked(force_prompt=False)
+            except AuthenticationError:
+                raise
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise _as_authentication_error(exc) from exc
 
     def login_interactive_sync(self, *, force_prompt: bool = False) -> AuthStatus:
         with self._lock:
-            if not force_prompt:
-                token = self._acquire_silent_locked(force_refresh=False)
-                if token:
-                    return self._status_snapshot()
-            self._acquire_interactive_locked(force_prompt=force_prompt)
-            return self._status_snapshot()
+            try:
+                if not force_prompt:
+                    token = self._acquire_silent_locked(force_refresh=False)
+                    if token:
+                        return self._status_snapshot()
+                self._acquire_interactive_locked(force_prompt=force_prompt)
+                return self._status_snapshot()
+            except AuthenticationError:
+                raise
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise _as_authentication_error(exc) from exc
 
     async def get_access_token(self, *, force_refresh: bool = False) -> str:
         return await asyncio.to_thread(
