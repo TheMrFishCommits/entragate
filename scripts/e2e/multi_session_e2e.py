@@ -155,7 +155,9 @@ class MultiSessionScenario:
         self.audit_since = utc_now()
         self.machine_ca_set = False
         self.listening_before = 0
-        self.console_disconnected = False
+        self.a_on_console = False
+        self.concurrent = False
+        self.roaming: User | None = None  # the account that is disconnected and reconnected
 
     # -- helpers ---------------------------------------------------------------
 
@@ -280,6 +282,9 @@ class MultiSessionScenario:
             with contextlib.suppress(OSError):
                 lines += log.read_text(encoding="utf-8", errors="replace").splitlines()
         return lines
+
+    def signed_on(self) -> list[User]:
+        return [u for u in self.users if u.session is not None]
 
     def other(self, user: User) -> User:
         return self.users[1] if user is self.users[0] else self.users[0]
@@ -466,33 +471,41 @@ class MultiSessionScenario:
         if a.session is None:
             raise RuntimeError(f"no session for {a.label}")
         r.check(True, f"{a.label}: Active session {a.session.session_id} ({a.session.station}) for {a.name} via mstsc /v:{a.host}")
-        r.log(f"  {b.label}, attempt 1: while the runner's own console session is signed in")
+        r.log(f"  {b.label}, attempt 1: a second Remote Desktop session while the runner's console session is signed in")
         b.session = self._connect(b, final=False)
         if b.session is None:
-            # Seen on hosted runners: the server shows B "Select a user to disconnect so that
-            # you can sign in. There are too many users signed in", offering only A; the prompt
-            # times out after 30 s and the connection ends. The runner's console session counts
-            # as one of the two sessions. Disconnecting it (its programs keep running, this
-            # driver among them) frees that place.
+            # Seen on hosted runners (Windows Server 2025, no Remote Desktop Session Host role):
+            # B is shown "Select a user to disconnect so that you can sign in. There are too many
+            # users signed in", offering only A; the prompt times out after 30 s and the
+            # connection ends. The runner's own console session (runneradmin, signed in
+            # automatically) takes the other place. Disconnecting it does not help: the console
+            # signs runneradmin in again at once and reconnects that session (seen in an
+            # earlier run). So A's session is moved to the console instead (tscon, run as
+            # SYSTEM, as an administrator would): the console is then A's, runneradmin's
+            # session is disconnected (its programs, this driver among them, keep running),
+            # and B can connect.
             self._stop_clients(b)
             wait_until(lambda: not real_logon.sessions_of(b.name), 60, 2)
             r.log(f"    no session for {b.label}; sessions: {self._sessions_line()}")
-            own = real_logon.own_session_id()
-            r.log(f"  {b.label}, attempt 2: after disconnecting the runner's own console session {own}")
-            try:
-                real_logon.disconnect_session(own)
-                self.console_disconnected = True
-            except OSError as exc:
-                r.log(f"    disconnecting session {own} failed: {exc}")
-            time.sleep(5)
-            r.log(f"    sessions now: {self._sessions_line()}")
-            r.check(
-                [s.state for s in real_logon.sessions_of(a.name)] == ["Active"],
-                f"{a.label}'s session is still Active after the runner's console was disconnected",
-            )
-            b.session = self._connect(b)
+            r.log(f"  {b.label}, attempt 2: after moving {a.label}'s session {a.session.session_id} to the console")
+            if self._move_to_console(a):
+                self.a_on_console = True
+                b.session = self._connect(b, final=False, diagnose=True)
         if b.session is None:
-            raise RuntimeError(f"no session for {b.label}")
+            self.concurrent = False
+            self.roaming = a if not self.a_on_console else None
+            r.log(
+                f"    NOT POSSIBLE on this runner: a second interactive session for {b.label} could not be opened "
+                f"while {a.label} is signed in (sessions: {self._sessions_line()}). The checks that need both "
+                "users at once are skipped; the disconnect and reconnect checks run with "
+                + (a.label if self.roaming else "nobody (A is on the console)")
+                + "."
+            )
+            if not self.roaming:
+                raise RuntimeError("no Remote Desktop session is left for the disconnect and reconnect checks")
+            return
+        self.concurrent = True
+        self.roaming = b if self.a_on_console else a
         r.check(True, f"{b.label}: Active session {b.session.session_id} ({b.session.station}) for {b.name} via mstsc /v:{b.host}")
         sessions = {s.user.lower(): s for s in real_logon.wts_sessions() if s.user}
         both = [sessions.get(u.name.lower()) for u in self.users]
@@ -505,7 +518,46 @@ class MultiSessionScenario:
         )
         self._screenshot("multi-session-both-logged-on.png")
 
-    def _connect(self, user: User, *, final: bool = True) -> real_logon.Session | None:
+    def _move_to_console(self, user: User) -> bool:
+        """``tscon <id> /dest:console`` as SYSTEM (no password needed then), in a scheduled task."""
+        r = self.report
+        assert user.session is not None  # noqa: S101 - for the type checker
+        task = "EntraGateE2ETscon-" + secrets.token_hex(3)
+        code, out = powershell(
+            "$ErrorActionPreference = 'Stop'; "
+            "$a = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\\tscon.exe') "
+            "-Argument ($env:EG_ID + ' /dest:console'); "
+            "$p = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest; "
+            "Register-ScheduledTask -TaskName $env:EG_TASK -Action $a -Principal $p -Force | Out-Null; "
+            "Start-ScheduledTask -TaskName $env:EG_TASK; "
+            "$deadline = (Get-Date).AddSeconds(60); "
+            "do { Start-Sleep -Seconds 2; $t = Get-ScheduledTask -TaskName $env:EG_TASK } "
+            "while ($t.State -eq 'Running' -and (Get-Date) -lt $deadline); "
+            "$i = Get-ScheduledTaskInfo -TaskName $env:EG_TASK; "
+            "'tscon task: state=' + $t.State + ' last_result=0x' + ('{0:X8}' -f $i.LastTaskResult); "
+            "Unregister-ScheduledTask -TaskName $env:EG_TASK -Confirm:$false",
+            {"EG_ID": str(user.session.session_id), "EG_TASK": task},
+            timeout=180,
+        )
+        r.log(f"    {' '.join(out.split())[-300:]} (exit code {code})")
+        moved: list[real_logon.Session] = []
+
+        def on_console() -> bool:
+            moved[:] = real_logon.sessions_of(user.name)
+            return len(moved) == 1 and moved[0].state == "Active" and moved[0].station.lower() == "console"
+
+        ok = wait_until(on_console, 30, 2)
+        self._stop_clients(user)
+        r.log(f"    sessions now: {self._sessions_line()}")
+        r.log(
+            f"    {user.label}'s session {user.session.session_id} "
+            + ("is now the console session (Active)" if ok else f"was not moved to the console ({moved})")
+        )
+        if ok:
+            user.session = moved[0]
+        return ok
+
+    def _connect(self, user: User, *, final: bool = True, diagnose: bool = False) -> real_logon.Session | None:
         """Start mstsc for the account and wait for its Active session.
 
         ``final``: a failure is a failed check, with diagnostics; otherwise it is only logged.
@@ -533,20 +585,21 @@ class MultiSessionScenario:
         for line in texts:
             r.log("    " + line)
         r.log(f"    mstsc {'is still running' if client.poll() is None else f'exited with code {client.poll()}'}")
-        if not final:
+        if not (final or diagnose):
             return None
         self._screenshot(f"multi-session-{user.label}-no-session.png")
         self._diagnostics(5)
         _code, out = powershell(real_logon.SESSION_EVENTS_SCRIPT, {"EG_MINUTES": "5"}, timeout=180)
         for line in out.splitlines():
             r.log("    | " + line[:600])
-        r.check(False, f"{user.label}: an Active session after mstsc /v:{user.host} (sessions: {self._sessions_line()})")
+        if final:
+            r.check(False, f"{user.label}: an Active session after mstsc /v:{user.host} (sessions: {self._sessions_line()})")
         return None
 
     def phase_proxies(self) -> None:
         r = self.report
         r.section("5. One proxy per account, each in its own session, started by its own Run entry")
-        for user in self.users:
+        for user in self.signed_on():
             assert user.session is not None and user.bin_dir is not None  # noqa: S101 - for the type checker
             procs: list[dict[str, object]] = []
 
@@ -598,14 +651,18 @@ class MultiSessionScenario:
                 f"{user.label}: the Security log shows that Explorer of the account created that proxy, once",
             )
         a, b = self.users
-        r.check(
-            not (a.proxy_pids & b.proxy_pids) and bool(a.proxy_pids) and bool(b.proxy_pids),
-            "the two proxies are different processes",
-        )
+        if self.concurrent:
+            r.check(
+                not (a.proxy_pids & b.proxy_pids) and bool(a.proxy_pids) and bool(b.proxy_pids),
+                "the two proxies are different processes",
+            )
 
     def phase_in_session(self) -> None:
         r = self.report
         r.section("6. From a process in each session: own proxy 200, the other account's proxy 403 peer_sid_mismatch")
+        if not self.concurrent:
+            r.log("    skipped: the two accounts could not be signed in at the same time on this runner")
+            return
         for user in self.users:
             other = self.other(user)
             assert other.url is not None  # noqa: S101 - for the type checker
@@ -667,6 +724,9 @@ class MultiSessionScenario:
     def phase_sign_in(self) -> None:
         r = self.report
         r.section("7. Both accounts sign in (device code, stand-in); each forwarded request carries only its own token")
+        if not self.concurrent:
+            r.log("    skipped: the two accounts could not be signed in at the same time on this runner")
+            return
         for user in self.users:
             self.idp.username = f"{user.name}@stand-in.test"
             issued, device_grants = len(self.idp.access_tokens), self.idp.count(DEVICE_CODE_GRANT)
@@ -726,8 +786,12 @@ class MultiSessionScenario:
 
     def phase_disconnect(self) -> None:
         r = self.report
-        a, b = self.users
-        assert a.session is not None and b.session is not None and a.url is not None  # noqa: S101
+        a = self.roaming
+        b = self.other(a) if a is not None and self.concurrent else None
+        if a is None:
+            r.log("    skipped: no account has a Remote Desktop session to disconnect")
+            return
+        assert a.session is not None and a.url is not None  # noqa: S101 - for the type checker
         r.section(f"8. {a.label}'s session {a.session.session_id} is disconnected; its proxy keeps running and answering")
         self.listening_before = sum(LISTENING_LINE in ln for ln in self.proxy_log(a))
         try:
@@ -746,16 +810,18 @@ class MultiSessionScenario:
         time.sleep(3)
         self._stop_clients(a)
         r.log(f"    sessions now: {self._sessions_line()}")
-        r.check(
-            [s.state for s in real_logon.sessions_of(b.name)] == ["Active"], f"{b.label}'s session is still Active"
-        )
+        if b is not None:
+            r.check(
+                [s.state for s in real_logon.sessions_of(b.name)] == ["Active"], f"{b.label}'s session is still Active"
+            )
         procs = self.proxies(a)
         r.check(
             {int(str(p["ProcessId"])) for p in procs} == a.proxy_pids
             and all(int(str(p["SessionId"])) == a.session.session_id for p in procs),
             f"{a.label}'s proxy is still running: the same process(es), in the disconnected session",
         )
-        r.check({int(str(p["ProcessId"])) for p in self.proxies(b)} == b.proxy_pids, f"{b.label}'s proxy is unaffected")
+        if b is not None:
+            r.check({int(str(p["ProcessId"])) for p in self.proxies(b)} == b.proxy_pids, f"{b.label}'s proxy is unaffected")
         code_h, body_h = http_request(a.url[0], "GET", f"/{a.url[1]}/_proxy/health")
         r.check(
             code_h == 403 and error_type(body_h) == "peer_sid_mismatch",
@@ -770,7 +836,10 @@ class MultiSessionScenario:
 
     def phase_reconnect(self) -> None:
         r = self.report
-        a, _b = self.users
+        a = self.roaming
+        if a is None:
+            r.log("    skipped: no account has a Remote Desktop session to reconnect")
+            return
         assert a.session is not None  # noqa: S101 - for the type checker
         r.section(f"9. {a.label} reconnects with mstsc: the same session, the same proxy, the Run entry not run again")
         since = utc_now()
@@ -908,13 +977,16 @@ class MultiSessionScenario:
             self.upstream.close()
             r.section("Result")
             r.log(f"{r.passed} checks passed, {len(r.failures)} failed")
-            r.log(f"the runner's own console session was disconnected to make room for the second user: {self.console_disconnected}")
+            r.log(f"two users signed in interactively at the same time: {self.concurrent}")
+            r.log(f"A's session was moved to the console to make room for B (tscon): {self.a_on_console}")
             groups = {
                 "A, two users logged on at the same time": ("phase_logons", "phase_proxies", "phase_in_session", "phase_sign_in"),
                 "B, disconnect and reconnect": ("phase_disconnect", "phase_reconnect"),
             }
             for what, names in groups.items():
-                if not all(n in failed_in for n in names):
+                if what.startswith("A") and "phase_logons" in failed_in and not self.concurrent:
+                    outcome = "NOT POSSIBLE on this runner (see section 4); only the parts for one user ran"
+                elif not all(n in failed_in for n in names):
                     outcome = "not (completely) reached"
                 else:
                     count = sum(failed_in[n] for n in names)
