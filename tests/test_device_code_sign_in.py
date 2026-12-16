@@ -153,14 +153,16 @@ def test_token_expiry_refresh_refused_refresh_token_and_sign_in_again_through_th
         except AuthenticationError:
             return False
 
+    notes: list[str] = []
     try:
         with _running_proxy(config) as port:
             assert sign_in(False)
             results = token_lifetime_checks(
-                port, URL_SECRET, idp, upstream, sign_in, api_key="lifetime-test-key", valid_seconds=6
+                port, URL_SECRET, idp, upstream, sign_in, api_key="lifetime-test-key", valid_seconds=6, notes=notes
             )
     finally:
         upstream.close()
+    print("\n".join(notes))  # what the proxy did that is observed, not asserted
     failed = [what for ok, what in results if not ok]
     assert not failed
     assert len(results) >= 18

@@ -28,6 +28,7 @@ Requires the ``cryptography`` package (a dependency of MSAL, so it is in the bui
 from __future__ import annotations
 
 import base64
+import contextlib
 import datetime
 import http.client
 import http.server
@@ -773,6 +774,9 @@ def token_lifetime_checks(
     )
     attempts = idp.refused_refreshes - refused
     note(f"refresh attempts the stand-in refused for that second request: {attempts}")
+    _, health = _request(port, "GET", f"/{url_secret}/_proxy/health", {}, None)
+    with contextlib.suppress(ValueError, AttributeError):
+        note(f"meanwhile the health endpoint reports authenticated={json.loads(health).get('authenticated')}")
     check(attempts <= 1, f"at most one refresh attempt per request, no retry loop ({attempts})")
 
     # 4. `entragate login` (device code) restores service; the proxy is not restarted.

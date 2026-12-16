@@ -176,6 +176,23 @@ def process_info(pid: int) -> dict[str, Any]:
     return parse_json(out.strip()) if code == 0 else {}
 
 
+def split_command_line(command_line: str) -> list[str]:
+    """CommandLineToArgvW: how a Windows program sees its command line."""
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    shell32.CommandLineToArgvW.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int))
+    shell32.CommandLineToArgvW.restype = ctypes.POINTER(wintypes.LPWSTR)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.LocalFree.argtypes = (ctypes.c_void_p,)
+    count = ctypes.c_int()
+    argv = shell32.CommandLineToArgvW(command_line.strip(), ctypes.byref(count))
+    if not argv:
+        return []
+    try:
+        return [argv[i] for i in range(count.value)]
+    finally:
+        kernel32.LocalFree(ctypes.cast(argv, ctypes.c_void_p))
+
+
 def own_sid() -> str:
     code, out = powershell("[Security.Principal.WindowsIdentity]::GetCurrent().User.Value", timeout=60)
     if code != 0:
@@ -515,9 +532,10 @@ class StandardUserScenario:
         """Sign the account in for real (Remote Desktop to this runner) and watch its Run entry.
 
         Before the logon the proxy that Setup started is stopped, so a proxy that runs
-        afterwards can only have come from the logon. If no session can be opened on this
-        runner, the phase is reported as SKIPPED with the client's and the system's own
-        messages; everything after the session exists is checked strictly.
+        afterwards can only have come from the logon. Hosted runners allow Remote Desktop
+        connections (``fDenyTSConnections`` is already 0 there); if no session can be opened,
+        the phase fails and logs the client's dialogs, the Remote Desktop and logon events
+        and a screenshot.
         """
         r = self.report
         r.section("3b. A real interactive logon (Remote Desktop from the runner to itself) starts the proxy")
@@ -550,7 +568,7 @@ class StandardUserScenario:
             problems.append(f"attempt {number} ({label}): {problem}")
         if session is None:
             self.real_logon = "not achieved"
-            r.log("  SKIPPED: no interactive session could be opened for the account on this runner:")
+            r.check(False, "a Remote Desktop session for the account could be opened on this runner")
             for problem in problems:
                 r.log("    " + problem)
             self._stop_clients()
@@ -636,11 +654,15 @@ class StandardUserScenario:
             all(str(p["Name"]).lower() == "entragate-bg.exe" for p in procs),
             "it is the windowless entragate-bg.exe from the account's bin folder",
         )
-        run_value = subprocess.list2cmdline([str(bin_dir / "entragate-bg.exe"), "serve"])
         root = roots[0] if roots else procs[0]
+        command_line = str(root.get("CommandLine") or "")
+        r.log(f"    its command line: {command_line}")
+        argv = split_command_line(command_line)
         r.check(
-            str(root.get("CommandLine") or "").strip() == run_value,
-            "its command line is the account's HKCU Run entry",
+            len(argv) == 2
+            and argv[0].lower() == str(bin_dir / "entragate-bg.exe").lower()
+            and argv[1] == "serve",
+            "its command line is the account's HKCU Run entry (the installed entragate-bg.exe, 'serve')",
         )
         parent = process_info(int(str(root["ParentProcessId"])))
         r.log(f"    its parent: {parent.get('Name')} in session {parent.get('SessionId')}")

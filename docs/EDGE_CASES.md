@@ -126,6 +126,8 @@ is answered locally and nothing is sent upstream.
 | Sign-in fails for a reason that is not the network (a tenant or authority the sign-in library rejects, a scope it does not allow, a token cache that cannot be written, a sign-in window that timed out) | 401 `entra_auth_error` that says what failed (one bounded line), so a configuration mistake is not presented as a network problem. A sign-in page or proxy that answers in place of Entra ID can look like a tenant error; the message says to check for one. | `auth._as_authentication_error` | `test_other_sign_in_failures_are_reported_as_what_they_are_not_as_a_network_problem` |
 | Nobody is signed in and automatic sign-in is off | 401 `entra_auth_error`, decided from the local token cache alone; Entra ID is not contacted. | `auth.EntraTokenProvider._acquire_silent_locked` | `test_nobody_signed_in_is_answered_without_contacting_entra` |
 | The user signs in (`entragate login`, `Sign-In.cmd`) or signs out (`entragate logout`) in another process while the proxy runs | The proxy takes it over at its next request or status check: it notices that the token cache file changed (time and size) and reads it again. No restart is needed. Two processes that both refresh at the same moment can still overwrite each other's cache file; the next sign-in or refresh repairs it. | `auth.EntraTokenProvider._reload_if_changed_locked` | `test_a_running_proxy_takes_over_a_sign_in_saved_by_another_process`, `test_a_running_proxy_takes_over_a_sign_out_or_account_switch_from_another_process`, `test_an_unchanged_cache_file_is_not_read_again`, `test_signed_in_requests_streams_and_401_replay_through_the_proxy`; CI job `package-setup-e2e` |
+| The access token expires while the proxy runs | The sign-in library treats a token with less than 5 minutes left as expired; the next request gets a new one with the refresh token, without user interaction, and the upstream receives the new token. | `auth.EntraTokenProvider._acquire_silent_locked` | `test_token_expiry_refresh_refused_refresh_token_and_sign_in_again_through_the_proxy` (real sign-in library, stand-in identity provider); CI job `package-setup-e2e` |
+| The identity provider refuses the refresh token (revoked, expired, password changed) and automatic sign-in is off | 401 `entra_auth_error` in JSON straight away, telling the user to run `entragate login`; nothing is forwarded and the proxy starts no sign-in. The sign-in library keeps the refused refresh token (it may still work for another scope) but remembers the identical refused request for 60 seconds, so the identity provider sees at most one attempt per minute from the proxy. `entragate login` or `Sign-In.cmd` in another process restores service without restarting the proxy. Until then, `status` and the health endpoint still report the account as signed in. | `auth.EntraTokenProvider.get_access_token_sync`, `proxy._handle_proxy` | same test; CI job `package-setup-e2e` |
 | The upstream answers 401 because the token is stale | One forced refresh, then the request is replayed once. | `proxy._send_upstream` | `test_end_to_end_openai_anthropic_sse_and_401_retry`, `test_signed_in_requests_streams_and_401_replay_through_the_proxy` (real sign-in library, stand-in identity provider); CI job `package-setup-e2e` |
 | A streamed response (Server-Sent Events) | Each piece is passed on as it arrives, not collected first. | `proxy._send_upstream` | `test_signed_in_requests_streams_and_401_replay_through_the_proxy`; CI job `package-setup-e2e` (the stand-in upstream sends the next event only after the previous one has come out of the proxy) |
 | The upstream answers 401 because the **API key** is wrong | No refresh: a new token cannot fix it, and refreshing would hit the identity provider on every such request. | `proxy._is_token_related_401` | `test_401_for_a_bad_subscription_key_does_not_force_a_token_refresh` |
@@ -155,6 +157,7 @@ is answered locally and nothing is sent upstream.
 | Setup is run again over an existing installation, with its proxy running | The existing config is kept (also when the package brings another one); only this installation's own processes are stopped; the new proxy has the same port and the same URL secret. | `packaging/install-user.ps1` | CI job `package-setup-e2e` |
 | Setup of this version is run over a running 0.3.0 installation (upgrade) | The 0.3.0 proxy is stopped and the new one started: one proxy, the new version (as the running proxy reports it), the same port and URL secret, the config kept (the new package's bundled config is not used), the `Path` entry once, the installed files replaced. | `packaging/install-user.ps1` | CI job `package-upgrade-e2e` (0.3.0 built from its release commit) |
 | Setup and Uninstall by a standard (non-administrator) account | Work without administrator rights: everything goes to that account's own `%LOCALAPPDATA%` and `HKCU`, and the proxy runs as that account. Another account (here an administrator) is refused at the peer-SID gate even with the right URL secret, and cannot get the instance proof either. | `packaging/install-user.ps1`, `packaging/uninstall-user.ps1` | CI job `package-standard-user-e2e` |
+| The user logs on to Windows (a real interactive logon) | Explorer starts the `HKCU\...\Run` entry that Setup registered: one proxy, the windowless `entragate-bg.exe serve`, in the new session and under the user's SID, on the same port with the same URL secret. It ends when the user logs off. | `win_env.install_hkcu_autostart` | CI job `package-standard-user-e2e` (a Remote Desktop session from the runner to itself as the standard account, see section 1.9) |
 | The account has no `HKCU\...\Run` key yet (it has never signed in interactively) | The key is created; registering autostart does not fail. | `win_env.install_hkcu_autostart` | `test_autostart_is_registered_when_the_user_has_no_run_key_yet`; CI job `package-standard-user-e2e` (the throwaway account's new profile has no Run key); the other jobs log whether the runner account had one |
 | The user `Path` already contains the entry, written with quotes, a trailing backslash or `%VAR%` | Recognised: no duplicate on install, removed on uninstall. Every other entry is written back unchanged and the registry value type is kept. | `Add-UserPathEntry`, `Remove-UserPathEntry` | CI job `package-setup-e2e` (a quoted entry, a `%VAR%` entry and the bin folder with a trailing backslash; `REG_EXPAND_SZ` and `REG_SZ`) |
 | Uninstall | Stops the proxy, removes autostart, the token cache, published environment variables and the `Path` entry, and deletes `%LOCALAPPDATA%\entragate` with everything in it (program files, config, URL secret, logs). Nothing is kept. | `packaging/uninstall-user.ps1` | `test_published_env_names_are_recorded_for_uninstall`; CI jobs `package-setup-e2e` (after a sign-in, so with a real token cache), `package-standard-user-e2e`, `package-upgrade-e2e` |
@@ -220,7 +223,19 @@ account):
    and that a `401` with a Bearer challenge from the upstream causes exactly one refresh
    grant and one replay with the new token and the same body, after which the new token
    is used without another grant. `proxy.log` must contain neither the URL secret nor any
-   token;
+   token. Then, through the same running proxy and with `auto_interactive_login = false`:
+   `Sign-In.cmd` signs in again and the stand-in now issues access tokens that the sign-in
+   library caches for 20 seconds (it treats a token with less than 5 minutes left as
+   expired). After that time the next request is answered `200` with a new token obtained
+   with the refresh token from the sign-in: one refresh grant, no device-code grant, and
+   the upstream receives the new token. The stand-in then revokes the refresh tokens it has
+   issued; once the token has expired again, requests are answered at once with
+   `401 entra_auth_error` in JSON telling the user to run `entragate login`, nothing is
+   forwarded and the proxy starts no sign-in of its own. `entragate login` (device code)
+   then restores service: the next request is answered `200` with the token of that
+   sign-in, by the same proxy process. `proxy.log` records the refused requests and
+   contains no token, device code, API key or URL secret (the same check as above,
+   covering every token issued in this part too);
 5. runs `Uninstall.cmd` from the installed bin folder and checks that processes, the
    install folder (with the real token cache), the `Path` entry, the autostart entry and
    the published variables are gone and the other `Path` entries are intact; then runs it
@@ -243,6 +258,27 @@ secret (`403 peer_sid_mismatch`) and its request for the instance proof, that th
 administrator's own `HKCU` and `%LOCALAPPDATA%` are untouched, and that Uninstall restores
 the account's `Path` and removes everything else.
 
+Between Setup and Uninstall the same job signs the standard account in for real, with
+Remote Desktop from the runner to itself, and watches its autostart entry
+(`scripts/e2e/real_logon.py`). The proxy that Setup started is stopped first. The job adds
+the account to Remote Desktop Users, allows saved credentials for `TERMSRV/*`, puts the
+account's password into the runner account's Credential Manager through the API (not on a
+command line) and starts the built-in client, `mstsc /v:127.0.0.2`. The client refuses
+`localhost` and `127.0.0.1`, but the Remote Desktop listener accepts the whole loopback
+range, so this is an ordinary Remote Desktop logon with Network Level Authentication:
+Winlogon, userinit and Explorer run for the account. (Hosted runners already allow Remote
+Desktop connections; nothing on the listener side had to be switched on.) From the
+administrator account the job checks that a new active session exists for the account;
+that exactly one proxy runs in that session, under the account's SID, as
+`entragate-bg.exe serve` from the account's bin folder; that its parent is the account's
+`explorer.exe` in that session (Explorer runs the `Run` entries; the job starts nothing in
+the session); that it refuses the administrator at the peer-SID gate; and, as the account,
+that `status --json` reports that process and the health request through the account's
+URL is answered `200` with the same port and URL secret as at Setup. It then logs the
+session off and checks that the session and the proxy are gone. If no session can be
+opened (a second attempt is made with Network Level Authentication switched off), the job
+fails and logs the client's dialogs, the Remote Desktop and logon events and a screenshot.
+
 **`package-upgrade-e2e`** (`scripts/e2e/upgrade_e2e.py`) builds the 0.3.0 package from its
 release commit (`b37d562`; there is no release tag) with that commit's own build script,
 installs it, then runs this version's installer over the running 0.3.0 proxy. It reads
@@ -261,13 +297,16 @@ How these runs differ from a real deployment:
   with a test-only certificate authority supplied through `REQUESTS_CA_BUNDLE`. The
   interactive (browser) and broker modes, Microsoft's own authority and instance
   discovery, Conditional Access and MFA are not exercised.
-- The standard account runs in a batch logon in session 0 started by Task Scheduler, not
-  in an interactive or Remote Desktop session. The job grants it "Log on as a batch job"
-  for that; Setup does not need that right. That Windows starts the registered autostart
-  command at logon is not observed in any job.
+- The standard account runs Setup and Uninstall in a batch logon in session 0 started by
+  Task Scheduler. The job grants it "Log on as a batch job" for that; Setup does not need
+  that right. Its real logon is a Remote Desktop logon to the runner itself, the first
+  interactive logon of a profile that the batch logon created; a logon at the console, a
+  logon after a restart, and Fast User Switching are not exercised. In
+  `package-setup-e2e` the administrator account's autostart command is run by the job
+  itself, not by a logon.
 - The upgrade is from 0.3.0 only, by the administrator account, without a sign-in.
 
-Still not exercised: a real logon, two users on one machine at the same time (the
+Still not exercised: two users on one machine at the same time (the
 standard-user job has a second account, but it is the administrator, refused because its
 process cannot be inspected by a standard user's proxy, see `proxy.log`), a machine-wide
 config in `C:\ProgramData`, a package without a bundled config (Setup then opens the

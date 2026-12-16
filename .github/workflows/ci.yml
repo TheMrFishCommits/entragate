@@ -166,10 +166,8 @@ jobs:
           python scripts\e2e\standard_user_e2e.py --zip dist\entragate-windows-x64.zip --artifacts "$env:RUNNER_TEMP\entragate-e2e"
           exit $LASTEXITCODE
 
-      # Always: the screenshots of the Remote Desktop attempts are wanted also when they are
-      # reported as skipped.
       - name: Upload the transcript, logs and screenshots (secrets redacted)
-        if: always()
+        if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: package-standard-user-e2e-logs

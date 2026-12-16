@@ -35,7 +35,7 @@ Found by building the package and running the built executable.
   into closes when it is done.
 
 ### Tests
-- The suite collects 191 tests: 190 pass and 1 is skipped when the tests are not run elevated.
+- The suite collects 192 tests: 191 pass and 1 is skipped when the tests are not run elevated.
 - New tests sign in with the real sign-in library (device code) against a stand-in identity
   provider on loopback (`tests/test_device_code_sign_in.py`), and send requests through an
   in-process proxy that was started before the sign-in: token injection, API key remapping,
@@ -74,6 +74,21 @@ Found by building the package and running the built executable.
   installs this version over the running 0.3.0 proxy: one proxy, the new version, the same
   port and URL secret, the config kept, the `Path` entry once.
 - The package is built once per run (`build-package`) and shared by the three jobs.
+- `package-setup-e2e` also lets a token expire and has its refresh token refused, through
+  the installed proxy that is signed in and without restarting it: the stand-in identity
+  provider issues access tokens that the sign-in library caches for 20 seconds, the next
+  request after that is served with a new token obtained with the refresh token (no user
+  interaction, the upstream receives the new token); then the stand-in revokes the refresh
+  tokens, requests get `401 entra_auth_error` in JSON at once (nothing forwarded, no sign-in
+  started by the proxy), and `entragate login` restores service. `proxy.log` holds no token,
+  device code, API key or URL secret. The same checks run against an in-process proxy in
+  `tests/test_device_code_sign_in.py`. No change to the product was needed.
+- `package-standard-user-e2e` also signs the standard account in for real: a Remote Desktop
+  session from the runner to itself (`mstsc /v:127.0.0.2`, with Network Level
+  Authentication). It checks that Explorer starts the account's `HKCU\...\Run` entry:
+  one proxy in that session under the account's SID, started by the account's
+  `explorer.exe`, answering the account's health request on the URL that Setup published,
+  and gone after logoff.
 
 ## 0.3.0
 
