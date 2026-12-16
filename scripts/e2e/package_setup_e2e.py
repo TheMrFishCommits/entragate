@@ -5,8 +5,13 @@ a built package. It edits the current user's PATH in HKCU, publishes user enviro
 variables, registers logon autostart and starts the proxy. It refuses to run unless it is
 inside GitHub Actions and ENTRAGATE_E2E_DISPOSABLE_MACHINE=1 is set.
 
-What it uses: made-up tenant and client IDs, no sign-in, and a stand-in upstream on
-loopback that only counts requests. Nothing is sent to Microsoft Entra ID or to a gateway.
+What it uses: made-up tenant and client IDs and a stand-in upstream on loopback that only
+counts requests. For the sign-in part (phase 4b) the config is switched to a stand-in
+identity provider (``stand_ins.StandInIdP``, HTTPS on loopback in the shape of an AD FS
+authority, with a certificate authority made for this run and trusted only through
+``REQUESTS_CA_BUNDLE`` in the environment of the commands this script starts) and to a
+stand-in upstream that records requests. Nothing is sent to Microsoft Entra ID or to a
+gateway.
 
 How Setup is run: Setup.cmd always attempts the Microsoft sign-in, which cannot complete
 here, so the installer is started exactly as Setup.cmd starts it
@@ -15,9 +20,9 @@ script's own -SkipLogin switch added. Uninstall is run through the real Uninstal
 the installed bin folder with that folder as the working directory (what a double-click
 does), with standard input closed so that its final "pause" returns.
 
-The URL secret is never printed: all output goes through a redactor, the output of commands
-is captured to a file and printed only after the current secret is known, and only SHA-256
-hashes of secrets are compared.
+The URL secret and the stand-in tokens are never printed: all output goes through a
+redactor, the output of commands is captured to a file and printed only after the current
+secret is known, and only SHA-256 hashes of secrets are compared.
 """
 
 from __future__ import annotations
@@ -65,20 +70,20 @@ class Report:
     def __init__(self, transcript: Path) -> None:
         self.failures: list[str] = []
         self.passed = 0
-        self._secrets: set[str] = set()
+        self._secrets: dict[str, str] = {}
         self._transcript = transcript.open("w", encoding="utf-8")
 
-    def add_secret(self, secret: str | None) -> None:
+    def add_secret(self, secret: str | None, label: str = "<url-secret>") -> None:
         if secret:
-            self._secrets.add(secret)
+            self._secrets[secret] = label
 
     @property
     def secrets(self) -> frozenset[str]:
         return frozenset(self._secrets)
 
     def redact(self, text: str) -> str:
-        for secret in self._secrets:
-            text = text.replace(secret, "<url-secret>")
+        for secret in sorted(self._secrets, key=len, reverse=True):
+            text = text.replace(secret, self._secrets[secret])
         return ANY_URL_SECRET_RE.sub(r"\1<url-secret>", text)
 
     def log(self, text: str = "") -> None:
@@ -144,7 +149,13 @@ def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
-def run(cmd: list[str], *, cwd: Path | None = None, timeout: float = 300) -> tuple[int | None, str]:
+def run(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 300,
+    env: dict[str, str] | None = None,
+) -> tuple[int | None, str]:
     """Run a command with standard input closed. Returns (exit code, combined output).
 
     Output goes to a file, not a pipe, so that a background process the command starts can
@@ -152,7 +163,7 @@ def run(cmd: list[str], *, cwd: Path | None = None, timeout: float = 300) -> tup
     """
     with tempfile.TemporaryFile() as sink:
         proc = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-            cmd, cwd=cwd, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT
+            cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT
         )
         try:
             code: int | None = proc.wait(timeout=timeout)
@@ -311,6 +322,9 @@ class Scenario:
         self.path_seeds_kept: list[str] = []
         self.path_kind = winreg.REG_EXPAND_SZ
         self.upstream_self_tests = 0
+        self.token_cache = self.install_root / "token_cache.bin"
+        self.signed_in = False
+        self._closers: list[Callable[[], None]] = []
 
     # -- small utilities -------------------------------------------------------
 
@@ -340,17 +354,27 @@ class Scenario:
                     self.report.add_secret(match.group(0).rsplit("/", 1)[1])
 
     def run_logged(
-        self, title: str, cmd: list[str], *, cwd: Path | None = None, timeout: float = 300
+        self,
+        title: str,
+        cmd: list[str],
+        *,
+        cwd: Path | None = None,
+        timeout: float = 300,
+        env: dict[str, str] | None = None,
     ) -> tuple[int | None, str]:
-        code, out = run(cmd, cwd=cwd, timeout=timeout)
+        code, out = run(cmd, cwd=cwd, timeout=timeout, env=env)
         self.learn_secrets()
         self.report.log(f"--- {title}: exit code {'TIMEOUT' if code is None else code}")
         for line in out.splitlines():
             self.report.log("    | " + line)
         return code, out
 
-    def cli_run(self, *cli_args: str, timeout: float = 180) -> tuple[int | None, str]:
-        return self.run_logged("entragate " + " ".join(cli_args), [str(self.cli), *cli_args], timeout=timeout)
+    def cli_run(
+        self, *cli_args: str, timeout: float = 180, env: dict[str, str] | None = None
+    ) -> tuple[int | None, str]:
+        return self.run_logged(
+            "entragate " + " ".join(cli_args), [str(self.cli), *cli_args], timeout=timeout, env=env
+        )
 
     def status_json(self) -> dict[str, object]:
         # Standard output only: a warning on standard error must not break the JSON.
@@ -807,6 +831,112 @@ class Scenario:
         self.one_running_proxy("after a second start")
         r.check(self.log_has_no_secret(), "proxy.log contains neither the old nor the new URL secret")
 
+    def phase_token_injection(self) -> None:
+        """Sign in through the installed Sign-In.cmd against a stand-in identity provider and
+        send requests through the installed, running proxy.
+
+        The config is changed the way IT would change it (edit config.toml, then
+        ``entragate restart``): the documented ``azure_ad.authority`` setting points at the
+        stand-in, ``auth_mode`` is ``device_code`` (no browser), and the upstream is a
+        stand-in that records what it receives. The job's certificate authority is trusted
+        only through ``REQUESTS_CA_BUNDLE`` in the environment of the commands started here;
+        the proxy inherits it from ``entragate restart``.
+        """
+        # Imported here: the other drivers reuse this module without the cryptography package.
+        from stand_ins import (
+            JobCA,
+            RecordingUpstream,
+            StandInIdP,
+            token_injection_checks,
+        )
+
+        r = self.report
+        r.section("4b. Sign-in and token injection through the installed proxy (stand-in identity provider)")
+        before = self.current_url()
+        if not r.check(before is not None and self.status_json().get("running") is True, "a proxy is running"):
+            return
+        assert before is not None  # noqa: S101 - for the type checker
+        port, secret = before
+
+        ca = JobCA(self.work / "job-ca")
+        idp = StandInIdP(ca, on_secret=lambda value: r.add_secret(value, "<stand-in-token>"))
+        upstream = RecordingUpstream(events=4, ack_timeout=15)
+        self._closers += [idp.close, upstream.close]
+        r.log(f"    stand-in identity provider: https://127.0.0.1:{idp.port}/adfs; recording upstream: port {upstream.port}")
+        r.check(
+            not self.token_cache.exists(), "no token cache exists before the sign-in (nobody was signed in)"
+        )
+
+        self.user_config.write_text(
+            "[azure_ad]\n"
+            'tenant_id = "00000000-0000-0000-0000-000000000000"\n'
+            'client_id = "11111111-1111-1111-1111-111111111111"\n'
+            'scopes = ["api://22222222-2222-2222-2222-222222222222/.default"]\n'
+            f'authority = "{idp.authority}"\n'
+            'auth_mode = "device_code"\n'
+            "auto_interactive_login = false\n\n"
+            "[gateway]\n"
+            f'upstream_base_url = "{upstream.base}"\n'
+            "trust_env_proxy = false\n\n"
+            "[server]\n"
+            'host = "127.0.0.1"\n'
+            "port = 0\n"
+            "publish_hkcu_env = true\n\n"
+            "[server.env_exports]\n"
+            'ENTRAGATE_URL = "{url}"\n'
+            'OPENAI_BASE_URL = "{url}/openai/v1"\n',
+            encoding="utf-8",
+        )
+        env = dict(os.environ, REQUESTS_CA_BUNDLE=str(ca.ca_file))
+        code, _out = self.cli_run("restart", env=env)
+        r.check(code == 0, f"entragate restart after the config change exits with code 0 (got {code})")
+        status = self.one_running_proxy("after the restart with the new config")
+        self._same_url("after the restart with the new config", port, secret)
+        r.check(
+            status.get("upstream_base_url") == upstream.base and status.get("authenticated") is False,
+            "status reports the new upstream and that nobody is signed in",
+        )
+
+        # Sign-In.cmd runs the installed `entragate login --force`; started from the bin folder
+        # with standard input closed, so that its final "pause" returns.
+        code, out = self.run_logged(
+            "Sign-In.cmd", ["cmd.exe", "/d", "/c", str(self.bin / "Sign-In.cmd")], cwd=self.bin, timeout=300, env=env
+        )
+        r.check("Signed in as: e2e-user@stand-in.test" in out, "Sign-In.cmd (entragate login --force) signs in")
+        r.check("approved automatically" in out, "the device-code message of the identity provider was shown")
+        r.check(idp.grants == ["urn:ietf:params:oauth:grant-type:device_code"], "one device-code grant was made")
+        r.check(
+            all(line.startswith(("GET /adfs/", "POST /adfs/")) for line in idp.requests),
+            "everything the sign-in sent went to the configured authority",
+        )
+        self.signed_in = bool(idp.access_tokens)
+        r.check(self.token_cache.is_file(), "the token cache was written to %LOCALAPPDATA%\\entragate\\token_cache.bin")
+        cache_bytes = self.token_cache.read_bytes() if self.token_cache.is_file() else b""
+        r.check(
+            bool(cache_bytes) and not any(t.encode() in cache_bytes for t in idp.access_tokens),
+            "the token cache does not hold the token in plain text (DPAPI-encrypted)",
+        )
+        code, out = self.cli_run("login", env=env)
+        r.check(
+            code == 0 and "Signed in as: e2e-user@stand-in.test" in out and len(idp.grants) == 1,
+            "a second `entragate login` uses the cached session (no new grant)",
+        )
+        status = self.status_json()
+        r.check(
+            status.get("authenticated") is True and status.get("account") == "e2e-user@stand-in.test",
+            "status --json reports the signed-in account",
+        )
+        code_h, body = http_request(port, "GET", f"/{secret}/_proxy/health")
+        r.check(
+            code_h == 200 and (body or {}).get("authenticated") is True,
+            "the running proxy took over the sign-in without a restart (health reports signed in)",
+        )
+
+        for passed, what in token_injection_checks(port, secret, idp, upstream):
+            r.check(passed, what)
+        r.check(self.log_has_no_secret(), "proxy.log contains neither the URL secret nor any stand-in token")
+        self.one_running_proxy("after the requests")
+
     def _same_url(self, what: str, port: int, secret: str) -> None:
         r = self.report
         now = self.current_url()
@@ -824,6 +954,8 @@ class Scenario:
         self.save_logs("before-uninstall")
         published = self.current_url()
         port = published[0] if published else None
+        if self.signed_in:
+            r.check(self.token_cache.is_file(), "a real token cache is present before Uninstall (signed in in 4b)")
         uninstall_cmd = self.bin / "Uninstall.cmd"
         if not r.check(uninstall_cmd.is_file(), "Uninstall.cmd is in the installed bin folder"):
             return
@@ -891,6 +1023,7 @@ class Scenario:
             self.phase_first_setup,
             self.phase_second_setup,
             self.phase_commands,
+            self.phase_token_injection,
             self.phase_uninstall,
         )
         try:
@@ -909,6 +1042,9 @@ class Scenario:
         finally:
             self.save_logs("final")
             self.upstream.close()
+            for close in self._closers:
+                with contextlib.suppress(Exception):
+                    close()
             r.section("Result")
             r.log(f"{r.passed} checks passed, {len(r.failures)} failed")
             for failure in r.failures:
