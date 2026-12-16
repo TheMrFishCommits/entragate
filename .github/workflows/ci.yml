@@ -58,18 +58,15 @@ jobs:
         shell: powershell
         run: |
           $failed = $false
-          Get-ChildItem packaging\*.ps1, scripts\*.ps1 | ForEach-Object {
+          Get-ChildItem packaging\*.ps1, scripts\*.ps1, scripts\e2e\*.ps1 | ForEach-Object {
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$null, [ref]$errors)
             if ($errors.Count) { $failed = $true; Write-Output "$($_.Name): $errors" } else { Write-Output "$($_.Name): OK" }
           }
           if ($failed) { exit 1 }
 
-  # Runs the real Setup and Uninstall of a built package. This edits the user PATH, the user
-  # environment and the logon autostart of the account it runs as, so it belongs on a
-  # disposable runner only (the script refuses to run anywhere else).
-  package-setup-e2e:
-    name: Package Setup and Uninstall, end to end
+  build-package:
+    name: Build the Windows package
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -87,18 +84,137 @@ jobs:
           powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\build-package.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Setup, second Setup, control commands and Uninstall from the built package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: entragate-package
+          path: |
+            dist/entragate-windows-x64.zip
+            dist/entragate-windows-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 3
+
+  # The jobs below run the real Setup and Uninstall of the built package. They edit the user
+  # PATH, the user environment and the logon autostart of the account they run as, and one
+  # of them creates a local account, so they belong on disposable runners only (the scripts
+  # refuse to run anywhere else).
+  package-setup-e2e:
+    name: Package Setup, sign-in, token injection and Uninstall, end to end
+    needs: build-package
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: entragate-package
+          path: dist
+
+      - name: Virtual environment for the stand-ins, from the hash-pinned lock file
+        shell: powershell
+        run: |
+          python -m venv .e2e
+          .e2e\Scripts\python -m pip install --require-hashes -r requirements/build.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Setup, second Setup, control commands, sign-in, requests and Uninstall from the built package
         shell: powershell
         env:
           ENTRAGATE_E2E_DISPOSABLE_MACHINE: "1"
         run: |
-          python scripts\e2e\package_setup_e2e.py --zip dist\entragate-windows-x64.zip --artifacts "$env:RUNNER_TEMP\entragate-e2e"
+          .e2e\Scripts\python scripts\e2e\package_setup_e2e.py --zip dist\entragate-windows-x64.zip --artifacts "$env:RUNNER_TEMP\entragate-e2e"
           exit $LASTEXITCODE
 
-      - name: Upload the transcript and proxy logs (URL secret redacted)
+      - name: Upload the transcript and proxy logs (secrets redacted)
         if: failure()
         uses: actions/upload-artifact@v4
         with:
           name: package-setup-e2e-logs
+          path: ${{ runner.temp }}/entragate-e2e
+          if-no-files-found: ignore
+
+  package-standard-user-e2e:
+    name: Package Setup and Uninstall as a standard user, end to end
+    needs: build-package
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: entragate-package
+          path: dist
+
+      - name: Setup, proxy and Uninstall as a throwaway standard user
+        shell: powershell
+        env:
+          ENTRAGATE_E2E_DISPOSABLE_MACHINE: "1"
+        run: |
+          python scripts\e2e\standard_user_e2e.py --zip dist\entragate-windows-x64.zip --artifacts "$env:RUNNER_TEMP\entragate-e2e"
+          exit $LASTEXITCODE
+
+      - name: Upload the transcript and logs (secrets redacted)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-standard-user-e2e-logs
+          path: ${{ runner.temp }}/entragate-e2e
+          if-no-files-found: ignore
+
+  package-upgrade-e2e:
+    name: Package upgrade from 0.3.0, end to end
+    needs: build-package
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: entragate-package
+          path: dist
+
+      # 0.3.0 has no release tag; b37d562 is the merge that released it.
+      - name: Build the 0.3.0 package from its release commit with its own build script
+        shell: powershell
+        run: |
+          git worktree add --detach .old-release b37d562
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Set-Location .old-release
+          python -m venv .venv
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\build-package.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Setup 0.3.0, then Setup of this version over it, then Uninstall
+        shell: powershell
+        env:
+          ENTRAGATE_E2E_DISPOSABLE_MACHINE: "1"
+        run: |
+          python scripts\e2e\upgrade_e2e.py --old-zip .old-release\dist\entragate-windows-x64.zip --old-version 0.3.0 --new-zip dist\entragate-windows-x64.zip --artifacts "$env:RUNNER_TEMP\entragate-e2e"
+          exit $LASTEXITCODE
+
+      - name: Upload the transcript and proxy logs (secrets redacted)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-upgrade-e2e-logs
           path: ${{ runner.temp }}/entragate-e2e
           if-no-files-found: ignore

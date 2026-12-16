@@ -125,7 +125,9 @@ is answered locally and nothing is sent upstream.
 | Microsoft Entra ID cannot be reached when a token is needed (no network, a refusing proxy, DNS or TLS failure, or an HTTP 5xx answer from the sign-in service) | 503 `entra_unreachable` in JSON; nothing is forwarded. The answer and the log warning name only the kind of failure, not proxy addresses or URLs. | `auth.EntraTokenProvider.get_access_token_sync`, `proxy._handle_proxy` | `test_unreachable_entra_is_a_clear_error_without_the_network_detail`, `test_unreachable_entra_gives_503_json_and_nothing_is_forwarded` |
 | Sign-in fails for a reason that is not the network (a tenant or authority the sign-in library rejects, a scope it does not allow, a token cache that cannot be written, a sign-in window that timed out) | 401 `entra_auth_error` that says what failed (one bounded line), so a configuration mistake is not presented as a network problem. A sign-in page or proxy that answers in place of Entra ID can look like a tenant error; the message says to check for one. | `auth._as_authentication_error` | `test_other_sign_in_failures_are_reported_as_what_they_are_not_as_a_network_problem` |
 | Nobody is signed in and automatic sign-in is off | 401 `entra_auth_error`, decided from the local token cache alone; Entra ID is not contacted. | `auth.EntraTokenProvider._acquire_silent_locked` | `test_nobody_signed_in_is_answered_without_contacting_entra` |
-| The upstream answers 401 because the token is stale | One forced refresh, then the request is replayed once. | `proxy._send_upstream` | `test_end_to_end_openai_anthropic_sse_and_401_retry` |
+| The user signs in (`entragate login`, `Sign-In.cmd`) or signs out (`entragate logout`) in another process while the proxy runs | The proxy takes it over at its next request or status check: it notices that the token cache file changed (time and size) and reads it again. No restart is needed. Two processes that both refresh at the same moment can still overwrite each other's cache file; the next sign-in or refresh repairs it. | `auth.EntraTokenProvider._reload_if_changed_locked` | `test_a_running_proxy_takes_over_a_sign_in_saved_by_another_process`, `test_a_running_proxy_takes_over_a_sign_out_or_account_switch_from_another_process`, `test_an_unchanged_cache_file_is_not_read_again`, `test_signed_in_requests_streams_and_401_replay_through_the_proxy`; CI job `package-setup-e2e` |
+| The upstream answers 401 because the token is stale | One forced refresh, then the request is replayed once. | `proxy._send_upstream` | `test_end_to_end_openai_anthropic_sse_and_401_retry`, `test_signed_in_requests_streams_and_401_replay_through_the_proxy` (real sign-in library, stand-in identity provider); CI job `package-setup-e2e` |
+| A streamed response (Server-Sent Events) | Each piece is passed on as it arrives, not collected first. | `proxy._send_upstream` | `test_signed_in_requests_streams_and_401_replay_through_the_proxy`; CI job `package-setup-e2e` (the stand-in upstream sends the next event only after the previous one has come out of the proxy) |
 | The upstream answers 401 because the **API key** is wrong | No refresh: a new token cannot fix it, and refreshing would hit the identity provider on every such request. | `proxy._is_token_related_401` | `test_401_for_a_bad_subscription_key_does_not_force_a_token_refresh` |
 | Many requests get a 401 at once | They share one forced refresh; further forced refreshes wait 30 seconds; requests inside that window are replayed with the newest token instead of failing. | `proxy._claim_forced_refresh` | `test_forced_token_refresh_is_rate_limited`, `test_concurrent_401s_share_one_forced_refresh_and_all_succeed` |
 | An interactive sign-in is open while `status` or the health endpoint is called | They answer immediately and report "busy"; they do not wait for the sign-in. | `auth.EntraTokenProvider.get_status` | `test_status_does_not_block_while_an_interactive_login_holds_the_lock` |
@@ -151,9 +153,11 @@ is answered locally and nothing is sent upstream.
 | Situation | What happens | Code | Test |
 |---|---|---|---|
 | Setup is run again over an existing installation, with its proxy running | The existing config is kept (also when the package brings another one); only this installation's own processes are stopped; the new proxy has the same port and the same URL secret. | `packaging/install-user.ps1` | CI job `package-setup-e2e` |
-| The account has no `HKCU\...\Run` key yet (it has never signed in interactively) | The key is created; registering autostart does not fail. | `win_env.install_hkcu_autostart` | `test_autostart_is_registered_when_the_user_has_no_run_key_yet`; CI job `package-setup-e2e` (the hosted runner account is such an account) |
+| Setup of this version is run over a running 0.3.0 installation (upgrade) | The 0.3.0 proxy is stopped and the new one started: one proxy, the new version (as the running proxy reports it), the same port and URL secret, the config kept (the new package's bundled config is not used), the `Path` entry once, the installed files replaced. | `packaging/install-user.ps1` | CI job `package-upgrade-e2e` (0.3.0 built from its release commit) |
+| Setup and Uninstall by a standard (non-administrator) account | Work without administrator rights: everything goes to that account's own `%LOCALAPPDATA%` and `HKCU`, and the proxy runs as that account. Another account (here an administrator) is refused at the peer-SID gate even with the right URL secret, and cannot get the instance proof either. | `packaging/install-user.ps1`, `packaging/uninstall-user.ps1` | CI job `package-standard-user-e2e` |
+| The account has no `HKCU\...\Run` key yet (it has never signed in interactively) | The key is created; registering autostart does not fail. | `win_env.install_hkcu_autostart` | `test_autostart_is_registered_when_the_user_has_no_run_key_yet`; CI job `package-standard-user-e2e` (the throwaway account's new profile has no Run key); the other jobs log whether the runner account had one |
 | The user `Path` already contains the entry, written with quotes, a trailing backslash or `%VAR%` | Recognised: no duplicate on install, removed on uninstall. Every other entry is written back unchanged and the registry value type is kept. | `Add-UserPathEntry`, `Remove-UserPathEntry` | CI job `package-setup-e2e` (a quoted entry, a `%VAR%` entry and the bin folder with a trailing backslash; `REG_EXPAND_SZ` and `REG_SZ`) |
-| Uninstall | Stops the proxy, removes autostart, the token cache, published environment variables and the `Path` entry, and deletes `%LOCALAPPDATA%\entragate` with everything in it (program files, config, URL secret, logs). Nothing is kept. | `packaging/uninstall-user.ps1` | `test_published_env_names_are_recorded_for_uninstall`; CI job `package-setup-e2e` (without a sign-in, so no real token cache was present) |
+| Uninstall | Stops the proxy, removes autostart, the token cache, published environment variables and the `Path` entry, and deletes `%LOCALAPPDATA%\entragate` with everything in it (program files, config, URL secret, logs). Nothing is kept. | `packaging/uninstall-user.ps1` | `test_published_env_names_are_recorded_for_uninstall`; CI jobs `package-setup-e2e` (after a sign-in, so with a real token cache), `package-standard-user-e2e`, `package-upgrade-e2e` |
 | `Uninstall.cmd` is started from the installed bin folder, which it is about to delete | It leaves that folder first (a folder that is some program's current directory cannot be removed) and does not read from its own file afterwards. A command prompt it was typed into closes when it is done. | `packaging/Uninstall.cmd`, `packaging/uninstall-user.ps1` | CI job `package-setup-e2e` (started with the bin folder as working directory, as a double-click does) |
 | Another program still has its current directory in the install folder during Uninstall (a terminal opened there) | Everything else is removed; the folder that is in use stays, and Uninstall says so and ends with an error instead of reporting success. | `packaging/uninstall-user.ps1` | - |
 | A dependency is replaced upstream after release | The build installs third-party packages only from a lock file with hashes, and builds the project itself with the pinned build tool rather than one fetched at build time; a package that does not match fails the build. | `requirements/build.lock`, `scripts/build-package.ps1` | CI lock-install step |
@@ -162,20 +166,25 @@ is answered locally and nothing is sent upstream.
 ### 1.9 What EntraGate has not been tested against
 
 The automated tests and the real-process smoke run use a stand-in upstream and a stand-in
-token source. The following have not been exercised: sign-in against a real Entra ID
-tenant, a real Azure AI Gateway, and two real users on one session host. (The package
-itself has been built from the lock file and its executables run in isolation: start,
-status, the gates, the limits, rotate, restart, stop and the port-in-use cases.)
+token source; two tests (`tests/test_device_code_sign_in.py`) use the real sign-in library
+against a stand-in identity provider. The following have not been exercised: sign-in
+against a real Entra ID tenant, a real Azure AI Gateway, and two real users on one session
+host. (The package itself has been built from the lock file and its executables run in
+isolation: start, status, the gates, the limits, rotate, restart, stop and the port-in-use
+cases.)
 
-The Setup and Uninstall scripts of a built package are run by the CI job
-`package-setup-e2e` (`scripts/e2e/package_setup_e2e.py`) on a hosted Windows runner, with
-made-up tenant and client IDs, no sign-in, and a stand-in upstream on loopback that only
-counts requests. On every push and pull request the job:
+Four CI jobs work with the built package on hosted Windows runners. `build-package` builds
+it once with `scripts/build-package.ps1`; the other three install it. They use made-up
+tenant and client IDs and stand-ins on loopback only; nothing is sent to Microsoft Entra
+ID or to a gateway. The URL secret, the stand-in tokens and the throwaway account's
+password are never written to the job log; secrets are compared by their SHA-256.
 
-1. builds the package with `scripts/build-package.ps1` and checks the zip against its
-   `.sha256`;
-2. unpacks it, puts a `config.toml` next to `Setup.cmd`, and runs the installer the way
-   `Setup.cmd` starts it, with the installer's `-SkipLogin` switch
+**`package-setup-e2e`** (`scripts/e2e/package_setup_e2e.py`, as the runner's administrator
+account):
+
+1. checks the zip against its `.sha256`, unpacks it, puts a `config.toml` next to
+   `Setup.cmd`, and runs the installer the way `Setup.cmd` starts it, with the installer's
+   `-SkipLogin` switch
    (`powershell.exe -NoProfile -ExecutionPolicy Bypass -File install-user.ps1 -SkipLogin`).
    It then checks the installed files, the user `Path` (see section 1.8), the autostart
    entry, that exactly one proxy runs, `entragate status`, the published environment
@@ -183,31 +192,87 @@ counts requests. On every push and pull request the job:
    `Host` and a web-page `Origin`, and that a forwarded request is answered with
    `401 missing_api_key` or, with a key, `401 entra_auth_error`, with nothing reaching the
    upstream;
-3. runs the installer again over the running proxy and checks that an edited config is
+2. runs the installer again over the running proxy and checks that an edited config is
    kept, that one proxy runs, and that port and URL secret are unchanged;
-4. runs `rotate-secret`, `restart`, `stop`, the registered autostart command line, and
+3. runs `rotate-secret`, `restart`, `stop`, the registered autostart command line, and
    `start` (twice) from the installed folder;
+4. signs in and sends requests through the installed proxy. The config is changed the way
+   an administrator would change it (edit `config.toml`, then `entragate restart`): the
+   existing `azure_ad.authority` setting points at a stand-in identity provider, `auth_mode`
+   is `device_code`, and the upstream is a stand-in that records what it receives. The
+   stand-in identity provider (`scripts/e2e/stand_ins.py`) serves HTTPS on loopback in the
+   shape of an AD FS authority (`https://127.0.0.1:<port>/adfs`: discovery, device
+   authorization and token endpoints), approves every device code on its second poll and
+   issues random, unsigned JWT-shaped tokens. Its certificate comes from a certificate
+   authority made for the run, which is trusted only through `REQUESTS_CA_BUNDLE` in the
+   environment of the commands the job starts (the proxy inherits it from
+   `entragate restart`); nothing is added to a certificate store. The installed
+   `Sign-In.cmd` (`entragate login --force`) signs in while the proxy is running, and the
+   job checks: one device-code grant, all sign-in traffic to the configured authority, the
+   token cache written DPAPI-encrypted, a second `entragate login` that reuses the cached
+   session, and that the running proxy takes the sign-in over without a restart. Through
+   the proxy it then checks that the upstream receives `Authorization: Bearer` with the
+   issued token; that the harness's API key (as a bearer token, as `x-api-key`, or in the
+   query string) arrives as `api-key` and `Ocp-Apim-Subscription-Key` and nowhere else, and
+   is removed from the URL; that the body is unchanged and the URL secret stripped; that
+   no token comes back to the harness; that Server-Sent Events arrive one at a time (the
+   stand-in sends the next event only after the previous one has come out of the proxy);
+   and that a `401` with a Bearer challenge from the upstream causes exactly one refresh
+   grant and one replay with the new token and the same body, after which the new token
+   is used without another grant. `proxy.log` must contain neither the URL secret nor any
+   token;
 5. runs `Uninstall.cmd` from the installed bin folder and checks that processes, the
-   install folder, the `Path` entry, the autostart entry and the published variables are
-   gone and the other `Path` entries are intact; then runs it once more from the unpacked
-   package, where there is nothing left to remove.
+   install folder (with the real token cache), the `Path` entry, the autostart entry and
+   the published variables are gone and the other `Path` entries are intact; then runs it
+   once more from the unpacked package, where there is nothing left to remove.
 
-The URL secret is never written to the job log; secrets are compared by their SHA-256.
+**`package-standard-user-e2e`** (`scripts/e2e/standard_user_e2e.py` and
+`standard_user_agent.ps1`) creates a throwaway local account that is a member of Users
+only, with a random password, and runs as that account, through a scheduled task registered
+with its password ("run whether the user is logged on or not", run level Limited):
+`install-user.ps1 -SkipLogin` from the unpacked package, started as `Setup.cmd` starts it,
+and later the installed `uninstall-user.ps1`, started as `Uninstall.cmd` starts it. Task
+Scheduler loads the account's own profile, so the account's own `HKCU`, `%LOCALAPPDATA%`
+and DPAPI are used. The job checks that the account's token carries neither the
+Administrator role nor the Administrators group; the installed files, config, `Path`,
+autostart entry and `ENTRAGATE_URL` in that account's profile and hive; that the account's
+`entragate status --json` and its own health request through its URL succeed; and, from
+the runner's administrator account, that the proxy processes run under the standard
+account's SID, that the proxy refuses the administrator's request **with** the correct URL
+secret (`403 peer_sid_mismatch`) and its request for the instance proof, that the
+administrator's own `HKCU` and `%LOCALAPPDATA%` are untouched, and that Uninstall restores
+the account's `Path` and removes everything else.
 
-That job does **not** exercise:
+**`package-upgrade-e2e`** (`scripts/e2e/upgrade_e2e.py`) builds the 0.3.0 package from its
+release commit (`b37d562`; there is no release tag) with that commit's own build script,
+installs it, then runs this version's installer over the running 0.3.0 proxy. It reads
+the running version from the proxy's instance proof (which also proves that the proxy
+holds the URL secret) and checks one proxy, version 0.3.0 before and this version after,
+the same port and URL secret, the config kept, the `Path` entry once, and a clean
+Uninstall. 0.3.0 cannot register autostart for an account without an `HKCU\...\Run` key
+(fixed in 0.3.1); if the runner account has none, the job creates the empty key first, as
+every interactively used account has it.
 
-- `Setup.cmd` itself. It always attempts the Microsoft sign-in, which cannot complete
-  without a tenant, so its one command is run directly with `-SkipLogin` added. The sign-in
-  step of Setup, `Sign-In.cmd` and `Status.cmd` are not run.
-- A standard user. The hosted runner account is an administrator, so the run does not
-  show that Setup works without administrator rights.
-- A real logon. The command registered under `HKCU\...\Run` is started directly; that
-  Windows starts it at logon is not observed.
-- Removal of a real token cache (nobody was signed in), a machine-wide config in
-  `C:\ProgramData`, a package without a bundled config (Setup then opens the example in
-  Notepad), a package downloaded with a browser, an upgrade from an older release, and a
-  second user on the same machine.
-- The failure paths of Setup (a proxy that does not start, a config that does not load).
+How these runs differ from a real deployment:
+
+- `Setup.cmd` itself is not run (it always attempts sign-in, and the jobs install with
+  `-SkipLogin`); `Status.cmd` is not run.
+- The sign-in is a device-code flow against a stand-in in the shape of an AD FS authority,
+  with a test-only certificate authority supplied through `REQUESTS_CA_BUNDLE`. The
+  interactive (browser) and broker modes, Microsoft's own authority and instance
+  discovery, Conditional Access and MFA are not exercised.
+- The standard account runs in a batch logon in session 0 started by Task Scheduler, not
+  in an interactive or Remote Desktop session. The job grants it "Log on as a batch job"
+  for that; Setup does not need that right. That Windows starts the registered autostart
+  command at logon is not observed in any job.
+- The upgrade is from 0.3.0 only, by the administrator account, without a sign-in.
+
+Still not exercised: a real logon, two users on one machine at the same time (the
+standard-user job has a second account, but it is the administrator, refused because its
+process cannot be inspected by a standard user's proxy, see `proxy.log`), a machine-wide
+config in `C:\ProgramData`, a package without a bundled config (Setup then opens the
+example in Notepad), a package downloaded with a browser, and the failure paths of Setup
+(a proxy that does not start, a config that does not load).
 
 ---
 

@@ -100,6 +100,18 @@ class DPAPITokenCacheStore:
         self.cache_path = cache_path
         self._entropy = entropy
 
+    def signature(self) -> tuple[int, int] | None:
+        """Modification time and size of the cache file (None if there is none).
+
+        Lets a long-running process notice that another process (``entragate login``,
+        ``Sign-In.cmd``, ``entragate logout``) has written or removed the cache.
+        """
+        try:
+            st = self.cache_path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
     def load_into(self, cache: msal.SerializableTokenCache) -> None:
         if not self.cache_path.exists():
             return
@@ -160,6 +172,8 @@ class EntraTokenProvider:
         # Bind DPAPI entropy to client_id + tenant_id so caches don't cross app registrations
         entropy = f"entragate:{config.tenant_id}:{config.client_id}".encode()
         self._store = DPAPITokenCacheStore(config.resolved_token_cache_path, entropy=entropy)
+        # Taken before reading, so a write that lands in between is picked up next time.
+        self._loaded_signature = self._store.signature()
         self._store.load_into(self._cache)
         self._last_expires_at: float | None = None
         self._app: msal.PublicClientApplication | None = None
@@ -223,8 +237,35 @@ class EntraTokenProvider:
                     return acc
         return accounts[0]
 
+    def _reload_if_changed_locked(self) -> None:
+        """Take over a sign-in or sign-out that another process saved (caller holds the lock).
+
+        ``entragate login`` and ``Sign-In.cmd`` sign in in their own process and save the
+        cache file; without this the running proxy would keep answering from the cache it
+        read at start until it was restarted. The cache object is refilled in place, so
+        the MSAL application bound to it stays valid.
+        """
+        current = self._store.signature()
+        if current == self._loaded_signature:
+            return
+        try:
+            fresh = msal.SerializableTokenCache()
+            self._store.load_into(fresh)
+        except OSError as exc:
+            # Typically the file is being replaced by that other process right now. Keep
+            # the cache as it is and try again on the next request.
+            logger.debug("Token cache could not be re-read yet (%s); will retry.", type(exc).__name__)
+            return
+        self._loaded_signature = current
+        # Refilled in place (a removed file means signed out), so the MSAL application
+        # bound to this cache object stays valid.
+        self._cache.deserialize(fresh.serialize() if current is not None else None)
+        self._last_expires_at = None
+        logger.info("Token cache changed on disk (sign-in or sign-out in another process); reloaded.")
+
     def _record_result(self, result: dict[str, Any]) -> str:
         self._store.save_from(self._cache)
+        self._loaded_signature = self._store.signature()
         token = result.get("access_token")
         if not token:
             err = result.get("error", "unknown_error")
@@ -287,6 +328,7 @@ class EntraTokenProvider:
         """Synchronously get a valid Entra ID JWT, refreshing or logging in with singleflight locking."""
         with self._lock:
             try:
+                self._reload_if_changed_locked()
                 token = self._acquire_silent_locked(force_refresh=force_refresh)
                 if token:
                     return token
@@ -307,6 +349,7 @@ class EntraTokenProvider:
     def login_interactive_sync(self, *, force_prompt: bool = False) -> AuthStatus:
         with self._lock:
             try:
+                self._reload_if_changed_locked()
                 if not force_prompt:
                     token = self._acquire_silent_locked(force_refresh=False)
                     if token:
@@ -339,6 +382,7 @@ class EntraTokenProvider:
             self._app = None
             self._last_expires_at = None
             self._store.clear()
+            self._loaded_signature = self._store.signature()
             logger.info("Cleared per-user Microsoft Entra ID token cache.")
 
     def _status_snapshot(self, *, busy: bool = False) -> AuthStatus:
@@ -364,8 +408,13 @@ class EntraTokenProvider:
         The lock is held for the whole of an interactive sign-in (minutes). Status is read
         from the in-memory MSAL cache, which has its own short-lived internal lock, so the
         health endpoint and ``entragate status`` stay responsive while a login is open.
+        When the lock is free, a sign-in or sign-out saved by another process is taken
+        over first.
         """
         acquired = self._lock.acquire(blocking=False)
         if acquired:
-            self._lock.release()
+            try:
+                self._reload_if_changed_locked()
+            finally:
+                self._lock.release()
         return self._status_snapshot(busy=not acquired)
