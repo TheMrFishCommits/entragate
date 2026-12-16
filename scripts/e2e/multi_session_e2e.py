@@ -519,27 +519,43 @@ class MultiSessionScenario:
         self._screenshot("multi-session-both-logged-on.png")
 
     def _move_to_console(self, user: User) -> bool:
-        """``tscon <id> /dest:console`` as SYSTEM (no password needed then), in a scheduled task."""
+        """Show the account's session on the console (as ``tscon <id> /dest:console``).
+
+        First WTSConnectSession from this driver, which runs in the console session, with
+        the account's password passed through the API; if that is refused, ``tscon`` as
+        SYSTEM (which needs no password) in a scheduled task, with its output in a file.
+        """
         r = self.report
         assert user.session is not None  # noqa: S101 - for the type checker
-        task = "EntraGateE2ETscon-" + secrets.token_hex(3)
-        code, out = powershell(
-            "$ErrorActionPreference = 'Stop'; "
-            "$a = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\\tscon.exe') "
-            "-Argument ($env:EG_ID + ' /dest:console'); "
-            "$p = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest; "
-            "Register-ScheduledTask -TaskName $env:EG_TASK -Action $a -Principal $p -Force | Out-Null; "
-            "Start-ScheduledTask -TaskName $env:EG_TASK; "
-            "$deadline = (Get-Date).AddSeconds(60); "
-            "do { Start-Sleep -Seconds 2; $t = Get-ScheduledTask -TaskName $env:EG_TASK } "
-            "while ($t.State -eq 'Running' -and (Get-Date) -lt $deadline); "
-            "$i = Get-ScheduledTaskInfo -TaskName $env:EG_TASK; "
-            "'tscon task: state=' + $t.State + ' last_result=0x' + ('{0:X8}' -f $i.LastTaskResult); "
-            "Unregister-ScheduledTask -TaskName $env:EG_TASK -Confirm:$false",
-            {"EG_ID": str(user.session.session_id), "EG_TASK": task},
-            timeout=180,
-        )
-        r.log(f"    {' '.join(out.split())[-300:]} (exit code {code})")
+        console = real_logon.console_session_id()
+        r.log(f"    console session: {console}; the driver's session: {real_logon.own_session_id()}")
+        try:
+            real_logon.connect_session(user.session.session_id, console, user.password)
+            r.log(f"    WTSConnectSession({user.session.session_id} -> console session {console}) succeeded")
+        except OSError as exc:
+            r.log(f"    WTSConnectSession({user.session.session_id} -> console session {console}) failed: {exc}")
+            task = "EntraGateE2ETscon-" + secrets.token_hex(3)
+            result = self.root / "tscon-output.txt"
+            code, out = powershell(
+                "$ErrorActionPreference = 'Stop'; "
+                "$a = New-ScheduledTaskAction -Execute (Join-Path $env:SystemRoot 'System32\\cmd.exe') "
+                "-Argument ('/d /c \"\"' + (Join-Path $env:SystemRoot 'System32\\tscon.exe') + '\" ' + $env:EG_ID + "
+                "' /dest:console /v > \"' + $env:EG_OUT + '\" 2>&1\"'); "
+                "$p = New-ScheduledTaskPrincipal -UserId 'NT AUTHORITY\\SYSTEM' -LogonType ServiceAccount -RunLevel Highest; "
+                "Register-ScheduledTask -TaskName $env:EG_TASK -Action $a -Principal $p -Force | Out-Null; "
+                "Start-ScheduledTask -TaskName $env:EG_TASK; "
+                "$deadline = (Get-Date).AddSeconds(60); "
+                "do { Start-Sleep -Seconds 2; $t = Get-ScheduledTask -TaskName $env:EG_TASK } "
+                "while ($t.State -eq 'Running' -and (Get-Date) -lt $deadline); "
+                "$i = Get-ScheduledTaskInfo -TaskName $env:EG_TASK; "
+                "'tscon as SYSTEM: state=' + $t.State + ' last_result=0x' + ('{0:X8}' -f $i.LastTaskResult); "
+                "Unregister-ScheduledTask -TaskName $env:EG_TASK -Confirm:$false",
+                {"EG_ID": str(user.session.session_id), "EG_TASK": task, "EG_OUT": str(result)},
+                timeout=180,
+            )
+            r.log(f"    {' '.join(out.split())[-300:]} (exit code {code})")
+            with contextlib.suppress(OSError):
+                r.log("    tscon said: " + " ".join(result.read_text(encoding="mbcs", errors="replace").split())[:300])
         moved: list[real_logon.Session] = []
 
         def on_console() -> bool:

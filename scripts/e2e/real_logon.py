@@ -346,6 +346,28 @@ try {
 } catch { "  (none: $($_.Exception.Message))" }
 """
 
+def connect_session(session_id: int, target_session_id: int, password: str) -> None:
+    """WTSConnectSessionW: what ``tscon <id> /dest:<target>`` does; the password through the API.
+
+    The target session (here the console, where the caller runs) is disconnected and the
+    session ``session_id`` is shown there instead. A caller that is not SYSTEM needs the
+    password of the account that owns ``session_id``.
+    """
+    wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+    wtsapi32.WTSConnectSessionW.argtypes = (wintypes.ULONG, wintypes.ULONG, wintypes.LPWSTR, wintypes.BOOL)
+    wtsapi32.WTSConnectSessionW.restype = wintypes.BOOL
+    buffer = ctypes.create_unicode_buffer(password)
+    try:
+        if not wtsapi32.WTSConnectSessionW(session_id, target_session_id, buffer, True):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        ctypes.memset(buffer, 0, ctypes.sizeof(buffer))
+
+
+def console_session_id() -> int:
+    return int(ctypes.windll.kernel32.WTSGetActiveConsoleSessionId())
+
+
 # Audit "Process Creation" (by subcategory GUID, so the name's language does not matter):
 # event 4688 in the Security log then names every new process and the process that made it.
 AUDIT_PROCESS_CREATION_SCRIPT = r"""
