@@ -457,6 +457,9 @@ class MultiSessionScenario:
             real_logon.store_credential(target, f"{self.computer}\\{user.name}", user.password, real_logon.CRED_TYPE_GENERIC)
         r.log("    each account's password is in the runner account's Credential Manager under its own TERMSRV target")
         r.log(f"    the driver runs in session {real_logon.own_session_id()}; sessions before: {self._sessions_line()}")
+        _code, out = powershell(real_logon.SESSION_LIMITS_SCRIPT, timeout=180)
+        for line in out.splitlines():
+            r.log("    | " + line)
         for user in self.users:
             user.session = self._connect(user)
             if user.session is None:
@@ -486,14 +489,24 @@ class MultiSessionScenario:
             found[:] = [s for s in real_logon.sessions_of(user.name) if s.state == "Active"]
             return bool(found) or client.poll() is not None
 
-        wait_until(active, 120, 3)
+        if not wait_until(active, 20, 2) and client.poll() is None:
+            # Not Active yet: record what the client shows (a prompt of the server appears in it).
+            r.log(f"    {user.label}: not Active after 20 s; sessions: {self._sessions_line()}")
+            for line in real_logon.window_texts(client.pid):
+                r.log("    " + line)
+            self._screenshot(f"multi-session-{user.label}-connecting.png")
+        wait_until(active, 100, 3)
         if found:
             return found[0]
         texts = real_logon.window_texts(client.pid) if client.poll() is None else []
         for line in texts:
             r.log("    " + line)
+        r.log(f"    mstsc {'is still running' if client.poll() is None else f'exited with code {client.poll()}'}")
         self._screenshot(f"multi-session-{user.label}-no-session.png")
         self._diagnostics(5)
+        _code, out = powershell(real_logon.SESSION_EVENTS_SCRIPT, {"EG_MINUTES": "5"}, timeout=180)
+        for line in out.splitlines():
+            r.log("    | " + line[:600])
         r.check(False, f"{user.label}: an Active session after mstsc /v:{user.host} (sessions: {self._sessions_line()})")
         return None
 

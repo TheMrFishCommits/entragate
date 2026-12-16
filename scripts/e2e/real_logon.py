@@ -383,3 +383,40 @@ try {
 }
 if ($found.Count) { ConvertTo-Json -InputObject $found -Compress } else { '[]' }
 """
+
+# The settings that decide how many Remote Desktop sessions the machine accepts.
+SESSION_LIMITS_SCRIPT = r"""
+$ErrorActionPreference = 'Continue'
+"OS: $((Get-CimInstance Win32_OperatingSystem).Caption) $((Get-CimInstance Win32_OperatingSystem).Version)"
+foreach ($key in 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server',
+                 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp',
+                 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services',
+                 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon') {
+    if (-not (Test-Path $key)) { "${key}: (absent)"; continue }
+    $p = Get-ItemProperty $key
+    $names = 'fSingleSessionPerUser','MaxInstanceCount','fDenyTSConnections','TSServerDrainMode','AllowMultipleTSSessions','TSAppCompat','LicensingMode','MaxConnectionTime','MaxDisconnectionTime','MaxIdleTime','fResetBroken','TSUserEnabled'
+    $vals = foreach ($n in $names) { if ($null -ne $p.$n) { "$n=$($p.$n)" } }
+    "${key}: $($vals -join ' ')"
+}
+try {
+    $ts = Get-CimInstance -Namespace root\cimv2\TerminalServices -ClassName Win32_TerminalServiceSetting -ErrorAction Stop
+    "TerminalServiceSetting: LicensingType=$($ts.LicensingType) AllowTSConnections=$($ts.AllowTSConnections) TerminalServerMode=$($ts.TerminalServerMode) SingleSession=$($ts.SingleSession)"
+} catch { "TerminalServiceSetting: $($_.Exception.Message)" }
+"Remote Desktop Session Host role installed: $((Get-WindowsFeature RDS-RD-Server -ErrorAction SilentlyContinue).Installed)"
+"""
+
+# The full text of recent session-manager events (arbitration, disconnect reasons).
+SESSION_EVENTS_SCRIPT = r"""
+$since = (Get-Date).AddMinutes(-[int]$env:EG_MINUTES)
+foreach ($log in 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational',
+                 'Microsoft-Windows-TerminalServices-LocalSessionManager/Admin',
+                 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Admin') {
+    "events in ${log}:"
+    try {
+        Get-WinEvent -FilterHashtable @{ LogName = $log; StartTime = $since } -MaxEvents 40 -ErrorAction Stop |
+            Where-Object { $_.Id -ne 59 } | Sort-Object TimeCreated | ForEach-Object {
+                "  $($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id) $((($_.Message -split "`n") | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ' / ')"
+            }
+    } catch { "  (none: $($_.Exception.Message))" }
+}
+"""
