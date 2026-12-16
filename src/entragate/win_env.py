@@ -451,7 +451,9 @@ def install_hkcu_autostart(config_path: Path | None = None) -> str:
 
     command = subprocess.list2cmdline(background_serve_command(config_path))
 
-    with winreg.OpenKey(
+    # CreateKeyEx, not OpenKey: an account that has never signed in interactively (or a
+    # trimmed profile) has no Run key yet, and opening it would fail with "file not found".
+    with winreg.CreateKeyEx(
         winreg.HKEY_CURRENT_USER,
         r"Software\Microsoft\Windows\CurrentVersion\Run",
         0,

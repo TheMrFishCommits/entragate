@@ -309,6 +309,8 @@ class Scenario:
         self.version = self._source_version()
         self.path_before_install: list[str] = []
         self.path_seeds_kept: list[str] = []
+        self.path_kind = winreg.REG_EXPAND_SZ
+        self.upstream_self_tests = 0
 
     # -- small utilities -------------------------------------------------------
 
@@ -598,6 +600,7 @@ class Scenario:
         r.log("  Requests to the running proxy")
         before = self.upstream.hits
         status, _body = http_request(self.upstream.port, "GET", "/self-test")
+        self.upstream_self_tests += 1
         r.check(
             status == 200 and self.upstream.hits == before + 1,
             "the stand-in upstream is reachable and counts requests",
@@ -683,6 +686,7 @@ class Scenario:
         # This time the bin folder is NOT in the user Path, and the value is a plain REG_SZ:
         # Setup has to add the entry and keep the kind.
         reg_write(ENV_KEY, "Path", ";".join(self.path_seeds_kept), winreg.REG_SZ)
+        self.path_kind = winreg.REG_SZ
 
         code, out = self.run_setup("Setup, second run")
         r.check(code == 0, f"the second Setup exits with code 0 (got {code})")
@@ -864,7 +868,10 @@ class Scenario:
             path_entries(raw) == self.path_seeds_kept,
             "the other Path entries (quoted, %VAR% and the ones that were there before) are intact and in order",
         )
-        r.check(kind == winreg.REG_SZ, f"the Path value kind is unchanged (is {kind_name(kind)})")
+        r.check(
+            kind == self.path_kind,
+            f"the Path value kind is unchanged ({kind_name(self.path_kind)}, is {kind_name(kind)})",
+        )
         r.check(reg_read(RUN_KEY, RUN_VALUE)[0] is None, "the autostart entry is gone")
         r.check(reg_read(ENV_KEY, "ENTRAGATE_URL")[0] is None, "ENTRAGATE_URL is removed")
         r.check(reg_read(ENV_KEY, "OPENAI_BASE_URL")[0] is None, "the second published variable is removed")
@@ -894,7 +901,11 @@ class Scenario:
                     self.learn_secrets()
                     r.check(False, f"{phase.__name__} stopped with {type(exc).__name__}: {exc}")
             r.section("Upstream")
-            r.check(self.upstream.hits == 1, f"the stand-in upstream saw only the self-test request (saw {self.upstream.hits})")
+            r.check(
+                self.upstream.hits == self.upstream_self_tests,
+                f"the stand-in upstream saw nothing but the test's own {self.upstream_self_tests} self-test "
+                f"request(s) (saw {self.upstream.hits})",
+            )
         finally:
             self.save_logs("final")
             self.upstream.close()
