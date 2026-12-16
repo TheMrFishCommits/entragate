@@ -81,8 +81,20 @@ function Remove-UserPathEntry {
 [Environment]::SetEnvironmentVariable("ENTRAGATE_URL", $null, "User")
 
 Start-Sleep -Milliseconds 500
+# PowerShell refuses to remove a folder that contains its current location, and Windows cannot
+# remove a folder that is a process's current directory. This script is usually started from
+# inside $InstallRoot (Uninstall.cmd lives in the bin folder), so step out of it first.
+$Elsewhere = [System.IO.Path]::GetTempPath()
+Set-Location -LiteralPath $Elsewhere
+[Environment]::CurrentDirectory = $Elsewhere
 if (Test-Path $InstallRoot) {
     Remove-Item -Path $InstallRoot -Recurse -Force -ErrorAction SilentlyContinue
 }
 
+if (Test-Path $InstallRoot) {
+    Write-Host "WARNING: $InstallRoot could not be removed completely because something is still using it." -ForegroundColor Yellow
+    Write-Host "Close any terminal or Explorer window that is open in that folder, then delete it." -ForegroundColor Yellow
+    Write-Host "Everything else (proxy, autostart, sign-in, environment variables, PATH entry) was removed for $env:USERNAME." -ForegroundColor Yellow
+    exit 1
+}
 Write-Host "Uninstalled entragate for $env:USERNAME." -ForegroundColor Green

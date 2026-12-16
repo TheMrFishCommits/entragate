@@ -77,7 +77,7 @@ After setup, these helper scripts live in `%LOCALAPPDATA%\entragate\bin\` (and i
 - **`Sign-In.cmd`** — Re-authenticate or switch Microsoft accounts if your Conditional Access policy requires fresh MFA.
 - **`entragate restart`** (in a terminal) — Restart your proxy, for example after IT changes `config.toml`. `entragate stop` and `entragate start` do what they say. `stop` returns once the proxy has shut down: responses that are still streaming get up to 30 seconds to finish, and `stop` waits up to 40 seconds after the proxy stops accepting requests. Your private URL secret is never sent when you run `stop`, `restart` or `rotate-secret`.
 - **`entragate rotate-secret`** (in a terminal) — Replace your private URL secret (see above).
-- **`Uninstall.cmd`** — Stop your proxy, remove logon autostart, sign out & delete your encrypted token cache, remove the environment variables and PATH entry Setup added, and remove `%LOCALAPPDATA%\entragate\`.
+- **`Uninstall.cmd`** — Stop your proxy, remove logon autostart, sign out & delete your encrypted token cache, remove the environment variables and PATH entry Setup added, and remove `%LOCALAPPDATA%\entragate\` with everything in it (including your config and the log). Close terminals that are open in that folder first; if the folder cannot be removed completely, Uninstall says so.
 
 ---
 

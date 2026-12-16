@@ -56,7 +56,7 @@ Supporting measures:
 - **Plaintext copies of the URL.** While the proxy is published, the full URL (with the secret) is also stored in `runtime.json`, `published_env.json` and your user environment, readable only by you (and by programs running as you).
 - **A malformed request line** is echoed back to the sender in the `400` answer (the web library's stock answer). It is not logged, and nothing crosses a user boundary.
 - **`ssl_verify = false`** is allowed for broken corporate TLS setups; it logs a warning on every start.
-- **Not tested against real services.** Nothing has been tested against a real Entra tenant, a real gateway, two real users on a session host, or a built Setup package.
+- **Not tested against real services.** Nothing has been tested against a real Entra tenant, a real gateway or two real users on a session host. A built package is installed, re-installed over a running proxy and uninstalled in CI on a hosted runner, without sign-in and with a stand-in gateway; `Setup.cmd` itself, sign-in, a real logon and a standard (non-administrator) account are not part of that run (see [docs/EDGE_CASES.md](docs/EDGE_CASES.md), section 1.9).
 
 See [docs/EDGE_CASES.md](docs/EDGE_CASES.md) for unusual situations and how EntraGate behaves in them, and [docs/SECURITY_CONTROLS.md](docs/SECURITY_CONTROLS.md) for the full list of controls and limits.
 
