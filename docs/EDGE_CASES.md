@@ -150,9 +150,12 @@ is answered locally and nothing is sent upstream.
 
 | Situation | What happens | Code | Test |
 |---|---|---|---|
-| Setup is run again over an existing installation | The existing config is kept; only this installation's own processes are stopped. | `packaging/install-user.ps1` | manual |
-| The user `Path` already contains the entry, written with quotes, a trailing backslash or `%VAR%` | Recognised: no duplicate on install, removed on uninstall. Every other entry is written back unchanged and the registry value type is kept. | `Add-UserPathEntry`, `Remove-UserPathEntry` | script logic exercised separately; not in the unit tests |
-| Uninstall | Removes autostart, the token cache, published environment variables and the `Path` entry. | `packaging/uninstall-user.ps1` | `test_published_env_names_are_recorded_for_uninstall` |
+| Setup is run again over an existing installation, with its proxy running | The existing config is kept (also when the package brings another one); only this installation's own processes are stopped; the new proxy has the same port and the same URL secret. | `packaging/install-user.ps1` | CI job `package-setup-e2e` |
+| The account has no `HKCU\...\Run` key yet (it has never signed in interactively) | The key is created; registering autostart does not fail. | `win_env.install_hkcu_autostart` | `test_autostart_is_registered_when_the_user_has_no_run_key_yet`; CI job `package-setup-e2e` (the hosted runner account is such an account) |
+| The user `Path` already contains the entry, written with quotes, a trailing backslash or `%VAR%` | Recognised: no duplicate on install, removed on uninstall. Every other entry is written back unchanged and the registry value type is kept. | `Add-UserPathEntry`, `Remove-UserPathEntry` | CI job `package-setup-e2e` (a quoted entry, a `%VAR%` entry and the bin folder with a trailing backslash; `REG_EXPAND_SZ` and `REG_SZ`) |
+| Uninstall | Stops the proxy, removes autostart, the token cache, published environment variables and the `Path` entry, and deletes `%LOCALAPPDATA%\entragate` with everything in it (program files, config, URL secret, logs). Nothing is kept. | `packaging/uninstall-user.ps1` | `test_published_env_names_are_recorded_for_uninstall`; CI job `package-setup-e2e` (without a sign-in, so no real token cache was present) |
+| `Uninstall.cmd` is started from the installed bin folder, which it is about to delete | It leaves that folder first (a folder that is some program's current directory cannot be removed) and does not read from its own file afterwards. A command prompt it was typed into closes when it is done. | `packaging/Uninstall.cmd`, `packaging/uninstall-user.ps1` | CI job `package-setup-e2e` (started with the bin folder as working directory, as a double-click does) |
+| Another program still has its current directory in the install folder during Uninstall (a terminal opened there) | Everything else is removed; the folder that is in use stays, and Uninstall says so and ends with an error instead of reporting success. | `packaging/uninstall-user.ps1` | - |
 | A dependency is replaced upstream after release | The build installs third-party packages only from a lock file with hashes, and builds the project itself with the pinned build tool rather than one fetched at build time; a package that does not match fails the build. | `requirements/build.lock`, `scripts/build-package.ps1` | CI lock-install step |
 | The executables are downloaded and run | They are not code-signed. | - | **Limit** |
 
@@ -160,10 +163,51 @@ is answered locally and nothing is sent upstream.
 
 The automated tests and the real-process smoke run use a stand-in upstream and a stand-in
 token source. The following have not been exercised: sign-in against a real Entra ID
-tenant, a real Azure AI Gateway, two real users on one session host, and the Setup and
-Uninstall scripts of a built package. (The package itself has been built from the lock
-file and its executables run in isolation: start, status, the gates, the limits, rotate,
-restart, stop and the port-in-use cases.)
+tenant, a real Azure AI Gateway, and two real users on one session host. (The package
+itself has been built from the lock file and its executables run in isolation: start,
+status, the gates, the limits, rotate, restart, stop and the port-in-use cases.)
+
+The Setup and Uninstall scripts of a built package are run by the CI job
+`package-setup-e2e` (`scripts/e2e/package_setup_e2e.py`) on a hosted Windows runner, with
+made-up tenant and client IDs, no sign-in, and a stand-in upstream on loopback that only
+counts requests. On every push and pull request the job:
+
+1. builds the package with `scripts/build-package.ps1` and checks the zip against its
+   `.sha256`;
+2. unpacks it, puts a `config.toml` next to `Setup.cmd`, and runs the installer the way
+   `Setup.cmd` starts it, with the installer's `-SkipLogin` switch
+   (`powershell.exe -NoProfile -ExecutionPolicy Bypass -File install-user.ps1 -SkipLogin`).
+   It then checks the installed files, the user `Path` (see section 1.8), the autostart
+   entry, that exactly one proxy runs, `entragate status`, the published environment
+   variables, the health endpoint, the refusals for a missing or wrong secret, a bad
+   `Host` and a web-page `Origin`, and that a forwarded request is answered with
+   `401 missing_api_key` or, with a key, `401 entra_auth_error`, with nothing reaching the
+   upstream;
+3. runs the installer again over the running proxy and checks that an edited config is
+   kept, that one proxy runs, and that port and URL secret are unchanged;
+4. runs `rotate-secret`, `restart`, `stop`, the registered autostart command line, and
+   `start` (twice) from the installed folder;
+5. runs `Uninstall.cmd` from the installed bin folder and checks that processes, the
+   install folder, the `Path` entry, the autostart entry and the published variables are
+   gone and the other `Path` entries are intact; then runs it once more from the unpacked
+   package, where there is nothing left to remove.
+
+The URL secret is never written to the job log; secrets are compared by their SHA-256.
+
+That job does **not** exercise:
+
+- `Setup.cmd` itself. It always attempts the Microsoft sign-in, which cannot complete
+  without a tenant, so its one command is run directly with `-SkipLogin` added. The sign-in
+  step of Setup, `Sign-In.cmd` and `Status.cmd` are not run.
+- A standard user. The hosted runner account is an administrator, so the run does not
+  show that Setup works without administrator rights.
+- A real logon. The command registered under `HKCU\...\Run` is started directly; that
+  Windows starts it at logon is not observed.
+- Removal of a real token cache (nobody was signed in), a machine-wide config in
+  `C:\ProgramData`, a package without a bundled config (Setup then opens the example in
+  Notepad), a package downloaded with a browser, an upgrade from an older release, and a
+  second user on the same machine.
+- The failure paths of Setup (a proxy that does not start, a config that does not load).
 
 ---
 

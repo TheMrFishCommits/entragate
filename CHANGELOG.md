@@ -18,12 +18,34 @@ Found by building the package and running the built executable.
   about a proxy or sign-in page is given only for failures it can explain.
 - When nobody is signed in, a request is answered from the local token cache alone
   (`401 entra_auth_error`); Entra ID is no longer contacted first.
+- `entragate install-autostart` (and therefore Setup) failed with "The system cannot find the
+  file specified" for an account that has no `HKCU\...\Run` registry key yet, for example one
+  that has never signed in interactively. The key is now created when it is missing.
+- `Uninstall.cmd` started from the installed bin folder (where Setup puts it) removed
+  nothing under `%LOCALAPPDATA%\entragate` and still printed that it had uninstalled: a folder
+  that is the current directory of the running script cannot be removed. Uninstall now leaves
+  the folder first. If the folder still cannot be removed completely (a terminal is open in
+  it), it says so and ends with an error. A command prompt that `Uninstall.cmd` was typed
+  into closes when it is done.
 
 ### Tests
-- The suite collects 184 tests: 183 pass and 1 is skipped when the tests are not run elevated.
+- The suite collects 185 tests: 184 pass and 1 is skipped when the tests are not run elevated.
 - The Windows package was built from the lock file and the built executables were exercised in
   isolation (start, status, gates, limits, rotate, restart, stop, port-in-use cases). Sign-in,
   token injection and the Setup script were not part of that run.
+- New CI job `package-setup-e2e`, on every push and pull request: builds the package with
+  `scripts/build-package.ps1`, checks the zip against its `.sha256`, and on the hosted Windows
+  runner runs the installer without sign-in (`install-user.ps1 -SkipLogin`, started the way
+  `Setup.cmd` starts it), a second install over the running proxy, `rotate-secret`,
+  `restart`, `stop`, the registered autostart command, `start`, and `Uninstall.cmd`. It
+  checks the installed files, the user `PATH` (seeded with a quoted entry, a `%VAR%` entry and
+  the bin folder with a trailing backslash), the autostart entry, the published environment
+  variables, `entragate status`, the health endpoint, the refusals for a missing secret, a bad
+  `Host` and a web-page `Origin`, the `401` answers without an API key and without sign-in,
+  and that Uninstall leaves nothing behind. It uses made-up IDs and a stand-in upstream on
+  loopback. It does not run `Setup.cmd` itself (which always attempts sign-in), any sign-in,
+  a real logon, or a standard (non-administrator) account; `docs/EDGE_CASES.md` section 1.9
+  has the full list. Both fixes above were found by this job.
 
 ## 0.3.0
 
