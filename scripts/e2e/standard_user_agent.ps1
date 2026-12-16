@@ -17,15 +17,27 @@
                         Uninstall has a running proxy to stop), runs the installed
                         uninstall-user.ps1 the way Uninstall.cmd does (from %SystemRoot%), and
                         records the state again.
+    -Action session   : (with -Tag) records the state as <Tag>.json, the session this process
+                        runs in, and, if the driver left them in -Out, a health request to
+                        ANOTHER user's proxy (cross-target.json: its port and URL secret) and
+                        a request forwarded through this user's own proxy (forward.json: path
+                        and API key). Used by multi_session_e2e.py, started by a scheduled
+                        task that runs in the user's interactive session.
+    -Action login     : (with -Tag) runs the installed `entragate login` (device code against
+                        the job's stand-in identity provider) and records its output.
+
+    -Tag also names the done file (<Action>-<Tag>.done) so that the driver can run an action
+    more than once.
 
     Output goes to files in -Out only. The published URL (with this user's private URL
     secret) is written to the state files for the driver, which never prints it.
 #>
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('install', 'probe', 'uninstall')][string]$Action,
+    [Parameter(Mandatory = $true)][ValidateSet('install', 'probe', 'uninstall', 'session', 'login')][string]$Action,
     [Parameter(Mandatory = $true)][string]$Out,
     [Parameter(Mandatory = $true)][string]$Package,
-    [int]$ReleaseWaitSeconds = 900
+    [int]$ReleaseWaitSeconds = 900,
+    [ValidatePattern('^[A-Za-z0-9-]*$')][string]$Tag = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +46,7 @@ $CmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
 $InstallRoot = Join-Path $env:LOCALAPPDATA 'entragate'
 $Bin = Join-Path $InstallRoot 'bin'
 $Cli = Join-Path $Bin 'entragate.exe'
+$DoneName = if ($Tag) { "$Action-$Tag" } else { $Action }
 
 function Get-RawValue {
     param([string]$SubKey, [string]$Name)
@@ -61,24 +74,31 @@ function Invoke-Redirected {
     return $process.ExitCode
 }
 
-function Get-OwnHealth {
-    $url = (Get-RawValue 'Environment' 'ENTRAGATE_URL').value
-    if (-not $url) { return [ordered]@{ status = $null; body = $null } }
-    $request = [System.Net.HttpWebRequest]::Create("$url/_proxy/health")
+function Invoke-Get {
+    # One GET without any proxy. Returns the status and body, or the kind of failure.
+    param([string]$Url, [hashtable]$Headers = @{})
+    $request = [System.Net.HttpWebRequest]::Create($Url)
     $request.Proxy = $null
     $request.Timeout = 20000
+    foreach ($name in $Headers.Keys) { $request.Headers.Add($name, $Headers[$name]) }
     try {
         $response = $request.GetResponse()
     } catch [System.Net.WebException] {
         $response = $_.Exception.Response
+        if (-not $response) { return [ordered]@{ status = $null; body = $null; failure = [string]$_.Exception.Status } }
     }
-    if (-not $response) { return [ordered]@{ status = $null; body = $null } }
     try {
         $reader = New-Object System.IO.StreamReader($response.GetResponseStream())
-        return [ordered]@{ status = [int]$response.StatusCode; body = $reader.ReadToEnd() }
+        return [ordered]@{ status = [int]$response.StatusCode; body = $reader.ReadToEnd(); failure = $null }
     } finally {
         $response.Close()
     }
+}
+
+function Get-OwnHealth {
+    $url = (Get-RawValue 'Environment' 'ENTRAGATE_URL').value
+    if (-not $url) { return [ordered]@{ status = $null; body = $null } }
+    return (Invoke-Get "$url/_proxy/health")
 }
 
 function Get-StatusJson {
@@ -151,6 +171,36 @@ try {
     } elseif ($Action -eq 'probe') {
         Save-State 'after-logon'
         Set-Content -LiteralPath (Join-Path $Out 'probe.done') -Value 'done' -Encoding ASCII
+    } elseif ($Action -eq 'session') {
+        if (-not $Tag) { throw '-Tag is required with -Action session' }
+        $me = [System.Diagnostics.Process]::GetCurrentProcess()
+        $session = [ordered]@{
+            pid = $me.Id
+            session_id = $me.SessionId
+            sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+            ca_bundle = $env:REQUESTS_CA_BUNDLE
+            cross = $null
+            forward = $null
+        }
+        $cross = Join-Path $Out 'cross-target.json'
+        if (Test-Path -LiteralPath $cross) {
+            $target = [System.IO.File]::ReadAllText($cross) | ConvertFrom-Json
+            $session.cross = Invoke-Get "http://127.0.0.1:$($target.port)/$($target.secret)/_proxy/health"
+        }
+        $forward = Join-Path $Out 'forward.json'
+        $url = (Get-RawValue 'Environment' 'ENTRAGATE_URL').value
+        if ((Test-Path -LiteralPath $forward) -and $url) {
+            $request = [System.IO.File]::ReadAllText($forward) | ConvertFrom-Json
+            $session.forward = Invoke-Get "$url$($request.path)" @{ 'x-api-key' = [string]$request.api_key }
+        }
+        ConvertTo-Json -InputObject $session -Depth 4 | Set-Content -LiteralPath (Join-Path $Out "$Tag.session.json") -Encoding UTF8
+        Save-State $Tag
+        Set-Content -LiteralPath (Join-Path $Out "$DoneName.done") -Value 'done' -Encoding ASCII
+    } elseif ($Action -eq 'login') {
+        if (-not $Tag) { throw '-Tag is required with -Action login' }
+        $code = Invoke-Redirected "`"$Cli`" login" $env:SystemRoot "$DoneName.log" $null
+        Set-Content -LiteralPath (Join-Path $Out "$DoneName.exit") -Value $code -Encoding ASCII
+        Set-Content -LiteralPath (Join-Path $Out "$DoneName.done") -Value 'done' -Encoding ASCII
     } else {
         $before = Get-StatusJson 'status-before-uninstall'
         $running = $false
@@ -166,8 +216,8 @@ try {
         Set-Content -LiteralPath (Join-Path $Out 'uninstall.done') -Value 'done' -Encoding ASCII
     }
 } catch {
-    Set-Content -LiteralPath (Join-Path $Out "$Action.error.txt") -Value ($_ | Out-String) -Encoding UTF8
-    Set-Content -LiteralPath (Join-Path $Out "$Action.done") -Value 'error' -Encoding ASCII
+    Set-Content -LiteralPath (Join-Path $Out "$DoneName.error.txt") -Value ($_ | Out-String) -Encoding UTF8
+    Set-Content -LiteralPath (Join-Path $Out "$DoneName.done") -Value 'error' -Encoding ASCII
     exit 1
 }
 exit 0

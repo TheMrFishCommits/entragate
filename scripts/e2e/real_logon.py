@@ -172,7 +172,7 @@ def delete_credentials(target: str) -> None:
 # ----------------------------------------------------------------------------- the client
 
 
-def write_default_rdp(user: str, *, credssp: bool) -> Path:
+def write_default_rdp(user: str, *, credssp: bool, host: str = RDP_HOST) -> Path:
     """The runner account's Default.rdp, which mstsc reads when started with /v: only.
 
     A connection file opened by name makes mstsc ask whether to trust its publisher; the
@@ -182,7 +182,7 @@ def write_default_rdp(user: str, *, credssp: bool) -> Path:
     documents.mkdir(parents=True, exist_ok=True)
     path = documents / "Default.rdp"
     lines = [
-        f"full address:s:{RDP_HOST}",
+        f"full address:s:{host}",
         f"username:s:{user}",
         "screen mode id:i:1",
         "desktopwidth:i:1280",
@@ -206,10 +206,19 @@ def write_default_rdp(user: str, *, credssp: bool) -> Path:
     return path
 
 
-def start_client() -> subprocess.Popen[bytes]:
+def start_client(host: str = RDP_HOST) -> subprocess.Popen[bytes]:
     return subprocess.Popen(  # noqa: S603 - fixed argv, no shell
-        [MSTSC, f"/v:{RDP_HOST}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        [MSTSC, f"/v:{host}"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
     )
+
+
+def disconnect_session(session_id: int) -> None:
+    """WTSDisconnectSession: what ``tsdiscon`` does. The session and its programs keep running."""
+    wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
+    wtsapi32.WTSDisconnectSession.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.BOOL)
+    wtsapi32.WTSDisconnectSession.restype = wintypes.BOOL
+    if not wtsapi32.WTSDisconnectSession(None, session_id, True):
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
 def window_texts(pid: int) -> list[str]:
@@ -335,4 +344,42 @@ try {
             "  $($_.TimeCreated.ToString('HH:mm:ss')) $($_.Id) $($lines -join '; ')"
         }
 } catch { "  (none: $($_.Exception.Message))" }
+"""
+
+# Audit "Process Creation" (by subcategory GUID, so the name's language does not matter):
+# event 4688 in the Security log then names every new process and the process that made it.
+AUDIT_PROCESS_CREATION_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+auditpol.exe /set /subcategory:'{0CCE922B-69AE-11D9-BED3-505054503030}' /success:enable
+if ($LASTEXITCODE -ne 0) { throw "auditpol exited with $LASTEXITCODE" }
+auditpol.exe /get /subcategory:'{0CCE922B-69AE-11D9-BED3-505054503030}' | Select-Object -Last 1
+"""
+
+# Process creation events (4688) since $env:EG_SINCE (ISO 8601, UTC) for executables whose
+# path starts with $env:EG_PREFIX, as JSON: time, new process id and name, creator process
+# id and name, and the creator's SID.
+PROCESS_CREATION_EVENTS_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$since = [DateTime]::Parse($env:EG_SINCE, $null, [Globalization.DateTimeStyles]::RoundtripKind).ToLocalTime()
+$prefix = $env:EG_PREFIX.ToLowerInvariant()
+$found = @()
+try {
+    $found = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4688; StartTime = $since } -ErrorAction Stop | ForEach-Object {
+        $d = @{}
+        foreach ($item in ([xml]$_.ToXml()).Event.EventData.Data) { $d[$item.Name] = [string]$item.'#text' }
+        if ($d['NewProcessName'] -and $d['NewProcessName'].ToLowerInvariant().StartsWith($prefix)) {
+            [pscustomobject]@{
+                time = $_.TimeCreated.ToUniversalTime().ToString('o')
+                pid = [Convert]::ToInt64($d['NewProcessId'], 16)
+                name = $d['NewProcessName']
+                parent_pid = [Convert]::ToInt64($d['ProcessId'], 16)
+                parent_name = $d['ParentProcessName']
+                subject_sid = $d['SubjectUserSid']
+            }
+        }
+    })
+} catch [System.Exception] {
+    if ($_.Exception.Message -notmatch 'No events were found') { throw }
+}
+if ($found.Count) { ConvertTo-Json -InputObject $found -Compress } else { '[]' }
 """

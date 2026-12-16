@@ -94,9 +94,9 @@ jobs:
           retention-days: 3
 
   # The jobs below run the real Setup and Uninstall of the built package. They edit the user
-  # PATH, the user environment and the logon autostart of the account they run as, and one
-  # of them creates a local account, so they belong on disposable runners only (the scripts
-  # refuse to run anywhere else).
+  # PATH, the user environment and the logon autostart of the account they run as, and two
+  # of them create local accounts and sign them in through Remote Desktop, so they belong on
+  # disposable runners only (the scripts refuse to run anywhere else).
   package-setup-e2e:
     name: Package Setup, sign-in, token injection, token expiry and Uninstall, end to end
     needs: build-package
@@ -171,6 +171,49 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: package-standard-user-e2e-logs
+          path: ${{ runner.temp }}/entragate-e2e
+          if-no-files-found: ignore
+
+  package-multi-session-e2e:
+    name: Two standard users logged on at once, disconnect and reconnect, end to end
+    needs: build-package
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: entragate-package
+          path: dist
+
+      - name: Virtual environment for the stand-ins, from the hash-pinned lock file
+        shell: powershell
+        run: |
+          python -m venv .e2e
+          .e2e\Scripts\python -m pip install --require-hashes -r requirements/build.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      # Two Remote Desktop sessions from the runner to itself (127.0.0.2 and 127.0.0.3), one
+      # per throwaway standard user, at the same time; then one is disconnected and reconnected.
+      - name: Two users at once, sign-in for each, disconnect and reconnect
+        shell: powershell
+        env:
+          ENTRAGATE_E2E_DISPOSABLE_MACHINE: "1"
+        run: |
+          .e2e\Scripts\python scripts\e2e\multi_session_e2e.py --zip dist\entragate-windows-x64.zip --artifacts "$env:RUNNER_TEMP\entragate-e2e"
+          exit $LASTEXITCODE
+
+      - name: Upload the transcript, logs and screenshots (secrets redacted)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-multi-session-e2e-logs
           path: ${{ runner.temp }}/entragate-e2e
           if-no-files-found: ignore
 
