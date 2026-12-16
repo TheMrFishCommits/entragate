@@ -39,6 +39,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 
+import real_logon
 from package_setup_e2e import (
     ENV_KEY,
     INSTALLED_FILES,
@@ -78,8 +79,11 @@ def runner_is_admin() -> bool:
     return bool(ctypes.windll.shell32.IsUserAnAdmin())
 
 
-def grant_batch_logon_right(sid: str) -> None:
-    """LsaAddAccountRights(SeBatchLogonRight): lets Task Scheduler log the account on as a batch job."""
+def grant_batch_logon_right(sid: str, right: str = "SeBatchLogonRight") -> None:
+    """LsaAddAccountRights(SeBatchLogonRight): lets Task Scheduler log the account on as a batch job.
+
+    Also used with SeRemoteInteractiveLogonRight for the Remote Desktop logon.
+    """
 
     class LsaUnicodeString(ctypes.Structure):
         _fields_ = (("Length", wintypes.USHORT), ("MaximumLength", wintypes.USHORT), ("Buffer", wintypes.LPWSTR))
@@ -131,7 +135,6 @@ def grant_batch_logon_right(sid: str) -> None:
     try:
         if not advapi32.ConvertStringSidToSidW(sid, ctypes.byref(psid)):
             raise ctypes.WinError(ctypes.get_last_error())
-        right = "SeBatchLogonRight"
         name = LsaUnicodeString(len(right) * 2, (len(right) + 1) * 2, right)
         status = advapi32.LsaAddAccountRights(handle, psid, ctypes.byref(name), 1)
         if status:
@@ -143,12 +146,13 @@ def grant_batch_logon_right(sid: str) -> None:
 
 
 def processes_with_owner(folder: Path) -> list[dict[str, object]]:
-    """entragate*.exe processes whose executable is under ``folder``, with their owner SID."""
+    """entragate*.exe processes whose executable is under ``folder``, with owner SID and session."""
     script = (
         "$p = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'entragate*' } | ForEach-Object { "
         "$o = Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid; "
         "[pscustomobject]@{ ProcessId = $_.ProcessId; ParentProcessId = $_.ParentProcessId; Name = $_.Name; "
-        "ExecutablePath = $_.ExecutablePath; OwnerSid = $o.Sid } }); "
+        "ExecutablePath = $_.ExecutablePath; OwnerSid = $o.Sid; SessionId = $_.SessionId; "
+        "CommandLine = $_.CommandLine } }); "
         "if ($p.Count) { ConvertTo-Json -InputObject $p -Compress } else { '[]' }"
     )
     code, out = powershell(script, timeout=120)
@@ -158,6 +162,18 @@ def processes_with_owner(folder: Path) -> list[dict[str, object]]:
     procs = loaded if isinstance(loaded, list) else [loaded]
     prefix = str(folder).rstrip("\\").lower() + "\\"
     return [p for p in procs if str(p.get("ExecutablePath") or "").lower().startswith(prefix)]
+
+
+def process_info(pid: int) -> dict[str, Any]:
+    """Name, session and owner SID of one process ({} if it no longer exists)."""
+    code, out = powershell(
+        f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId = {int(pid)}'; "
+        "if ($p) { $o = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid; "
+        "ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ Name = $p.Name; SessionId = $p.SessionId; "
+        "OwnerSid = $o.Sid }) } else { '{}' }",
+        timeout=60,
+    )
+    return parse_json(out.strip()) if code == 0 else {}
 
 
 def own_sid() -> str:
@@ -190,6 +206,9 @@ class StandardUserScenario:
         self.sid: str | None = None
         self.admin_sid = own_sid()
         self.profile: Path | None = None
+        self.bin_dir: Path | None = None
+        self.real_logon = "not attempted"
+        self._clients: list[subprocess.Popen[bytes]] = []
         self.path_before: dict[str, Any] = {}
         self.url: tuple[int, str] | None = None
 
@@ -396,6 +415,7 @@ class StandardUserScenario:
             "the bundled config was copied to the user's %LOCALAPPDATA%\\entragate\\config.toml",
         )
         bin_dir = Path(str(after.get("localappdata"))) / "entragate" / "bin"
+        self.bin_dir = bin_dir
 
         r.log("  The user's HKCU")
         path_after = after.get("path") or {}
@@ -489,6 +509,203 @@ class StandardUserScenario:
             + " (a real user's proxy lives in their interactive session instead)"
         )
 
+    # -- the real logon ----------------------------------------------------------
+
+    def phase_real_logon(self) -> None:
+        """Sign the account in for real (Remote Desktop to this runner) and watch its Run entry.
+
+        Before the logon the proxy that Setup started is stopped, so a proxy that runs
+        afterwards can only have come from the logon. If no session can be opened on this
+        runner, the phase is reported as SKIPPED with the client's and the system's own
+        messages; everything after the session exists is checked strictly.
+        """
+        r = self.report
+        r.section("3b. A real interactive logon (Remote Desktop from the runner to itself) starts the proxy")
+        if self.sid is None or self.bin_dir is None or self.url is None:
+            r.check(False, "Setup as the standard user succeeded (the logon needs its Run entry)")
+            return
+        bin_dir = self.bin_dir
+        r.log(f"    the driver runs in session {real_logon.own_session_id()}")
+
+        procs = processes_with_owner(bin_dir)
+        if procs:
+            pids = ",".join(str(int(str(p["ProcessId"]))) for p in procs)
+            powershell(f"Stop-Process -Id {pids} -Force -ErrorAction SilentlyContinue", timeout=60)
+        r.check(
+            wait_until(lambda: not processes_with_owner(bin_dir), 30, 2),
+            "no proxy of the account runs before the logon (the one Setup started was stopped)",
+        )
+        r.check(not real_logon.sessions_of(self.name), "the account has no session yet")
+
+        session: real_logon.Session | None = None
+        problems: list[str] = []
+        attempts = (
+            ("Network Level Authentication on, saved credentials", True),
+            ("Network Level Authentication off", False),
+        )
+        for number, (label, nla) in enumerate(attempts, start=1):
+            session, problem = self._try_remote_desktop(number, label, nla=nla)
+            if session is not None:
+                break
+            problems.append(f"attempt {number} ({label}): {problem}")
+        if session is None:
+            self.real_logon = "not achieved"
+            r.log("  SKIPPED: no interactive session could be opened for the account on this runner:")
+            for problem in problems:
+                r.log("    " + problem)
+            self._stop_clients()
+            return
+        self.real_logon = "achieved"
+        r.check(True, f"a new {session.state} session {session.session_id} ({session.station}) exists for the account")
+        self._check_logon_proxy(session)
+        self._log_off(session)
+
+    def _try_remote_desktop(self, number: int, label: str, *, nla: bool) -> tuple[real_logon.Session | None, str]:
+        r = self.report
+        r.log(f"  Attempt {number}: mstsc /v:{real_logon.RDP_HOST}, {label}")
+        assert self.sid is not None  # noqa: S101 - for the type checker
+        code, out = powershell(
+            real_logon.ENABLE_SCRIPT,
+            {"EG_STD_NAME": self.name, "EG_RDU_SID": real_logon.REMOTE_DESKTOP_USERS_SID, "EG_NLA": "1" if nla else "0"},
+            timeout=180,
+        )
+        for line in out.splitlines():
+            r.log("    | " + line)
+        if code != 0:
+            return None, f"enabling Remote Desktop failed with exit code {code}: {' '.join(out.split())[-300:]}"
+        try:
+            grant_batch_logon_right(self.sid, "SeRemoteInteractiveLogonRight")
+            user = f"{self.computer}\\{self.name}"
+            real_logon.delete_credentials(real_logon.RDP_TARGET)
+            real_logon.store_credential(real_logon.RDP_TARGET, user, self.password, real_logon.CRED_TYPE_GENERIC)
+            real_logon.write_default_rdp(user, credssp=nla)
+        except OSError as exc:
+            return None, f"preparing the client failed: {type(exc).__name__}: {exc}"
+        r.log("    the account may log on through Remote Desktop; its password is in the runner account's Credential Manager")
+        client = real_logon.start_client()
+        self._clients.append(client)
+        found: list[real_logon.Session] = []
+
+        def active() -> bool:
+            found[:] = [s for s in real_logon.sessions_of(self.name) if s.state == "Active"]
+            return bool(found) or client.poll() is not None
+
+        wait_until(active, 120, 3)
+        if found:
+            return found[0], ""
+        exit_code = client.poll()
+        texts = real_logon.window_texts(client.pid) if exit_code is None else []
+        self._screenshot(f"real-logon-attempt-{number}.png")
+        for line in texts:
+            r.log("    " + line)
+        self._diagnostics(5)
+        sessions = [f"{s.session_id}/{s.station}/{s.user or '-'}/{s.state}" for s in real_logon.wts_sessions()]
+        dialog = " | ".join(t.strip() for t in texts if t.strip()) or "no dialog text"
+        self._stop_clients()
+        state = "still running" if exit_code is None else f"exited with code {exit_code}"
+        return None, f"no Active session for the account after 120 s; mstsc {state}; its windows: {dialog}; sessions: {sessions}"
+
+    def _check_logon_proxy(self, session: real_logon.Session) -> None:
+        r = self.report
+        assert self.bin_dir is not None and self.url is not None  # noqa: S101 - for the type checker
+        bin_dir = self.bin_dir
+        procs: list[dict[str, object]] = []
+
+        def proxy_up() -> bool:
+            procs[:] = processes_with_owner(bin_dir)
+            return bool(procs)
+
+        r.check(wait_until(proxy_up, 240, 3), "after the logon a proxy of the account starts (waited up to 240 s)")
+        self._screenshot("real-logon-session.png")
+        r.log(
+            "    processes: "
+            + str([(p["Name"], p["ProcessId"], p["ParentProcessId"], p["SessionId"], p["OwnerSid"] == self.sid) for p in procs])
+        )
+        if not procs:
+            self._diagnostics(10)
+            return
+        pids = {int(str(p["ProcessId"])) for p in procs}
+        roots = [p for p in procs if int(str(p["ParentProcessId"])) not in pids]
+        r.check(len(roots) == 1 and 1 <= len(procs) <= 2, f"exactly one proxy ({len(procs)} processes)")
+        r.check(
+            all(int(str(p["SessionId"])) == session.session_id for p in procs),
+            f"it runs in the new session {session.session_id}",
+        )
+        r.check(all(p.get("OwnerSid") == self.sid for p in procs), "it runs under the account's SID")
+        r.check(
+            all(str(p["Name"]).lower() == "entragate-bg.exe" for p in procs),
+            "it is the windowless entragate-bg.exe from the account's bin folder",
+        )
+        run_value = subprocess.list2cmdline([str(bin_dir / "entragate-bg.exe"), "serve"])
+        root = roots[0] if roots else procs[0]
+        r.check(
+            str(root.get("CommandLine") or "").strip() == run_value,
+            "its command line is the account's HKCU Run entry",
+        )
+        parent = process_info(int(str(root["ParentProcessId"])))
+        r.log(f"    its parent: {parent.get('Name')} in session {parent.get('SessionId')}")
+        r.check(
+            str(parent.get("Name") or "").lower() == "explorer.exe"
+            and parent.get("SessionId") == session.session_id
+            and parent.get("OwnerSid") == self.sid,
+            "it was started by the account's Explorer in that session (which runs the Run entries), not by the test",
+        )
+        port, secret = self.url
+        code_h, body_h = http_request(port, "GET", f"/{secret}/_proxy/health")
+        r.check(
+            code_h == 403 and error_type(body_h) == "peer_sid_mismatch",
+            f"it listens on the account's port and refuses the administrator (got {code_h} {error_type(body_h)})",
+        )
+        r.check(self.run_as_user("probe", 300), "the account looked at its proxy (scheduled task)")
+        state = self.state("after-logon")
+        status = parse_status(state)
+        r.check(status.get("running") is True and status.get("pid") in pids, "the account's status reports that proxy as running")
+        health = state.get("health") or {}
+        body = parse_json(health.get("body"))
+        r.check(
+            health.get("status") == 200 and body.get("status") == "ok" and body.get("user_sid") == self.sid,
+            "the account's health request through its URL is answered 200 by that proxy",
+        )
+        match = URL_RE.match(str((state.get("entragate_url") or {}).get("value") or ""))
+        r.check(
+            match is not None and int(match.group(1)) == port and match.group(2) == secret,
+            "the published URL is the one Setup published (same port and URL secret)",
+        )
+
+    def _log_off(self, session: real_logon.Session) -> None:
+        r = self.report
+        code, out = run(["logoff.exe", str(session.session_id)], timeout=120)
+        r.check(code == 0, f"logoff {session.session_id} exits with code 0 (got {code}) {' '.join(out.split())[:200]}")
+        r.check(
+            wait_until(lambda: not real_logon.sessions_of(self.name), 120, 2),
+            "the account's session is gone after the logoff",
+        )
+        assert self.bin_dir is not None  # noqa: S101 - for the type checker
+        bin_dir = self.bin_dir
+        r.check(
+            wait_until(lambda: not processes_with_owner(bin_dir), 60, 2),
+            "the proxy ended with the session",
+        )
+        self._stop_clients()
+
+    def _stop_clients(self) -> None:
+        for client in self._clients:
+            if client.poll() is None:
+                client.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    client.wait(30)
+        self._clients.clear()
+
+    def _screenshot(self, name: str) -> None:
+        code, out = powershell(real_logon.SCREENSHOT_SCRIPT, {"EG_SHOT": str(self.artifacts / name)}, timeout=60)
+        self.report.log(f"    screenshot {name}: " + ("saved, " + out.strip() if code == 0 else "failed: " + " ".join(out.split())[-200:]))
+
+    def _diagnostics(self, minutes: int) -> None:
+        code, out = powershell(real_logon.DIAGNOSTICS_SCRIPT, {"EG_MINUTES": str(minutes)}, timeout=180)
+        self.report.log(f"    diagnostics (exit code {code}):")
+        for line in out.splitlines():
+            self.report.log("    | " + line[:400])
+
     def _blocked_reasons(self, install_root: Path) -> list[str]:
         lines: list[str] = []
         for log in sorted(install_root.glob("proxy.log*")):
@@ -541,6 +758,11 @@ class StandardUserScenario:
     def cleanup(self) -> None:
         r = self.report
         r.section("Cleanup (task, account, profile, shared folder)")
+        self._stop_clients()
+        with contextlib.suppress(OSError):
+            real_logon.delete_credentials(real_logon.RDP_TARGET)
+        for session in real_logon.sessions_of(self.name):
+            run(["logoff.exe", str(session.session_id)], timeout=120)
         steps = [
             ("scheduled task", f"Unregister-ScheduledTask -TaskName '{self.task}' -Confirm:$false"),
             ("account", f"Remove-LocalUser -Name '{self.name}'"),
@@ -563,7 +785,13 @@ class StandardUserScenario:
         r = self.report
         r.log(f"EntraGate standard-user end-to-end test, source version {self.version}")
         try:
-            for phase in (self.phase_account, self.phase_package, self.phase_install, self.phase_uninstall):
+            for phase in (
+                self.phase_account,
+                self.phase_package,
+                self.phase_install,
+                self.phase_real_logon,
+                self.phase_uninstall,
+            ):
                 try:
                     phase()
                 except Exception as exc:
@@ -587,6 +815,7 @@ class StandardUserScenario:
             self.upstream.close()
             r.section("Result")
             r.log(f"{r.passed} checks passed, {len(r.failures)} failed")
+            r.log(f"real interactive logon: {self.real_logon}")
             for failure in r.failures:
                 r.log(f"  FAILED: {failure}")
             secrets_seen = r.secrets

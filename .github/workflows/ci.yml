@@ -98,7 +98,7 @@ jobs:
   # of them creates a local account, so they belong on disposable runners only (the scripts
   # refuse to run anywhere else).
   package-setup-e2e:
-    name: Package Setup, sign-in, token injection and Uninstall, end to end
+    name: Package Setup, sign-in, token injection, token expiry and Uninstall, end to end
     needs: build-package
     runs-on: windows-latest
     timeout-minutes: 30
@@ -122,7 +122,7 @@ jobs:
           .e2e\Scripts\python -m pip install --require-hashes -r requirements/build.lock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Setup, second Setup, control commands, sign-in, requests and Uninstall from the built package
+      - name: Setup, second Setup, control commands, sign-in, requests, token expiry and refusal, Uninstall from the built package
         shell: powershell
         env:
           ENTRAGATE_E2E_DISPOSABLE_MACHINE: "1"
@@ -139,10 +139,10 @@ jobs:
           if-no-files-found: ignore
 
   package-standard-user-e2e:
-    name: Package Setup and Uninstall as a standard user, end to end
+    name: Package Setup, real logon and Uninstall as a standard user, end to end
     needs: build-package
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -156,7 +156,9 @@ jobs:
           name: entragate-package
           path: dist
 
-      - name: Setup, proxy and Uninstall as a throwaway standard user
+      # Also opens a Remote Desktop session from the runner to itself (127.0.0.2) as that
+      # user, to see its HKCU Run entry start the proxy at a real logon.
+      - name: Setup, proxy, real logon and Uninstall as a throwaway standard user
         shell: powershell
         env:
           ENTRAGATE_E2E_DISPOSABLE_MACHINE: "1"
@@ -164,8 +166,10 @@ jobs:
           python scripts\e2e\standard_user_e2e.py --zip dist\entragate-windows-x64.zip --artifacts "$env:RUNNER_TEMP\entragate-e2e"
           exit $LASTEXITCODE
 
-      - name: Upload the transcript and logs (secrets redacted)
-        if: failure()
+      # Always: the screenshots of the Remote Desktop attempts are wanted also when they are
+      # reported as skipped.
+      - name: Upload the transcript, logs and screenshots (secrets redacted)
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: package-standard-user-e2e-logs
