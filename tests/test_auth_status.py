@@ -290,3 +290,24 @@ def test_an_unchanged_cache_file_is_not_read_again(tmp_path, monkeypatch):
         running.get_access_token_sync()
         running.get_status()
     assert reads == []
+
+
+def test_a_cache_file_that_cannot_be_read_yet_is_retried_not_an_error(tmp_path, monkeypatch):
+    provider = _provider(tmp_path)
+    cache_file = provider._store.cache_path
+    cache_file.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_bytes(b"changed by another process")
+    calls = []
+
+    def _locked(cache):
+        calls.append(1)
+        raise PermissionError("being replaced")
+
+    monkeypatch.setattr(provider._store, "load_into", _locked)
+    status = provider.get_status()  # must answer, not raise
+    assert status.authenticated is False
+    assert provider._loaded_signature != provider._store.signature()  # not taken over yet
+    monkeypatch.undo()
+    provider.get_status()
+    assert provider._loaded_signature == provider._store.signature()  # taken over on retry
+    assert calls == [1]

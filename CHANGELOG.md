@@ -35,7 +35,7 @@ Found by building the package and running the built executable.
   into closes when it is done.
 
 ### Tests
-- The suite collects 190 tests: 189 pass and 1 is skipped when the tests are not run elevated.
+- The suite collects 191 tests: 190 pass and 1 is skipped when the tests are not run elevated.
 - New tests sign in with the real sign-in library (device code) against a stand-in identity
   provider on loopback (`tests/test_device_code_sign_in.py`), and send requests through an
   in-process proxy that was started before the sign-in: token injection, API key remapping,

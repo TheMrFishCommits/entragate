@@ -248,9 +248,18 @@ class EntraTokenProvider:
         current = self._store.signature()
         if current == self._loaded_signature:
             return
+        try:
+            fresh = msal.SerializableTokenCache()
+            self._store.load_into(fresh)
+        except OSError as exc:
+            # Typically the file is being replaced by that other process right now. Keep
+            # the cache as it is and try again on the next request.
+            logger.debug("Token cache could not be re-read yet (%s); will retry.", type(exc).__name__)
+            return
         self._loaded_signature = current
-        self._cache.deserialize(None)  # a removed file means signed out
-        self._store.load_into(self._cache)
+        # Refilled in place (a removed file means signed out), so the MSAL application
+        # bound to this cache object stays valid.
+        self._cache.deserialize(fresh.serialize() if current is not None else None)
         self._last_expires_at = None
         logger.info("Token cache changed on disk (sign-in or sign-out in another process); reloaded.")
 
