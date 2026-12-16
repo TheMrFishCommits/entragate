@@ -10,6 +10,9 @@
                         a health request to its own proxy), then waits until the driver has
                         finished its checks (release file) so that the driver can look at the
                         running proxy while this logon session still exists.
+    -Action probe     : records the state only (status and a health request to its own
+                        proxy). Used while the account is signed in interactively, to look at
+                        the proxy that its logon autostart started.
     -Action uninstall : records the state, starts the proxy if it is not running (so that
                         Uninstall has a running proxy to stop), runs the installed
                         uninstall-user.ps1 the way Uninstall.cmd does (from %SystemRoot%), and
@@ -19,7 +22,7 @@
     secret) is written to the state files for the driver, which never prints it.
 #>
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('install', 'uninstall')][string]$Action,
+    [Parameter(Mandatory = $true)][ValidateSet('install', 'probe', 'uninstall')][string]$Action,
     [Parameter(Mandatory = $true)][string]$Out,
     [Parameter(Mandatory = $true)][string]$Package,
     [int]$ReleaseWaitSeconds = 900
@@ -145,6 +148,9 @@ try {
         while (-not (Test-Path -LiteralPath $release) -and (Get-Date) -lt $deadline) {
             Start-Sleep -Seconds 1
         }
+    } elseif ($Action -eq 'probe') {
+        Save-State 'after-logon'
+        Set-Content -LiteralPath (Join-Path $Out 'probe.done') -Value 'done' -Encoding ASCII
     } else {
         $before = Get-StatusJson 'status-before-uninstall'
         $running = $false

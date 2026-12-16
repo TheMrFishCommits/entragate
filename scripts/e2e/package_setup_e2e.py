@@ -35,6 +35,7 @@ import http.server
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -45,6 +46,7 @@ import time
 import winreg
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 ENV_KEY = "Environment"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -324,6 +326,8 @@ class Scenario:
         self.upstream_self_tests = 0
         self.token_cache = self.install_root / "token_cache.bin"
         self.signed_in = False
+        # Set by phase 4b for phase 4c: the stand-ins and the environment that trusts them.
+        self.sign_in_stand_ins: tuple[Any, Any, dict[str, str]] | None = None
         self._closers: list[Callable[[], None]] = []
 
     # -- small utilities -------------------------------------------------------
@@ -941,6 +945,81 @@ class Scenario:
             r.check(passed, what)
         r.check(self.log_has_no_secret(), "proxy.log contains neither the URL secret nor any stand-in token")
         self.one_running_proxy("after the requests")
+        if self.signed_in:
+            self.sign_in_stand_ins = (idp, upstream, env)
+
+    def phase_token_lifetime(self) -> None:
+        """Token expiry and refresh, a refused refresh token, and a new sign-in, through the
+        installed proxy that is already signed in (phase 4b), without restarting it.
+
+        The stand-in identity provider issues access tokens that the sign-in library caches
+        for 20 seconds (it treats a token with less than 5 minutes left as expired), then
+        refuses the refresh tokens it has issued. ``auto_interactive_login`` is false.
+        """
+        from stand_ins import token_lifetime_checks
+
+        r = self.report
+        r.section("4c. Token expiry and refresh, a refused refresh token, sign-in again (installed proxy)")
+        before = self.current_url()
+        if not r.check(
+            self.sign_in_stand_ins is not None and before is not None, "the proxy is signed in (phase 4b)"
+        ):
+            return
+        assert self.sign_in_stand_ins is not None and before is not None  # noqa: S101 - for the type checker
+        idp, upstream, env = self.sign_in_stand_ins
+        port, secret = before
+        pid = self.status_json().get("pid")
+        api_key = "lifetime-key-" + secrets.token_hex(8)
+        r.add_secret(api_key, "<api-key>")
+
+        def sign_in(force: bool) -> bool:
+            if force:
+                # Sign-In.cmd runs `entragate login --force`.
+                _code, out = self.run_logged(
+                    "Sign-In.cmd",
+                    ["cmd.exe", "/d", "/c", str(self.bin / "Sign-In.cmd")],
+                    cwd=self.bin,
+                    timeout=300,
+                    env=env,
+                )
+            else:
+                _code, out = self.cli_run("login", env=env)
+            return "Signed in as: e2e-user@stand-in.test" in out
+
+        notes: list[str] = []
+        results = token_lifetime_checks(
+            port, secret, idp, upstream, sign_in, api_key=api_key, valid_seconds=20, notes=notes
+        )
+        for passed, what in results:
+            r.check(passed, what)
+        for text in notes:
+            r.log("    note: " + text)
+
+        status = self.one_running_proxy("after the expiry, the refusal and the new sign-in")
+        r.check(status.get("pid") == pid, "the same proxy process served all of it (it was not restarted)")
+        code_h, body = http_request(port, "GET", f"/{secret}/_proxy/health")
+        r.check(
+            code_h == 200 and (body or {}).get("authenticated") is True,
+            "health reports the account as signed in again",
+        )
+        r.log("  proxy.log")
+        lines = self.proxy_log_lines("Entra ID token acquisition failed")
+        for line in lines[:3]:
+            r.log("    | " + line)
+        r.check(bool(lines), "proxy.log records the failed token acquisition (one line per refused request)")
+        r.check(
+            self.log_has_no_secret(),
+            "proxy.log contains no access, refresh or ID token, device code, API key or URL secret",
+        )
+
+    def proxy_log_lines(self, needle: str) -> list[str]:
+        """Redacted lines of proxy.log* that contain ``needle``."""
+        found: list[str] = []
+        for log in sorted(self.install_root.glob("proxy.log*")):
+            with contextlib.suppress(OSError):
+                text = log.read_text(encoding="utf-8", errors="replace")
+                found += [self.report.redact(line.strip())[:300] for line in text.splitlines() if needle in line]
+        return found
 
     def _same_url(self, what: str, port: int, secret: str) -> None:
         r = self.report
@@ -1029,6 +1108,7 @@ class Scenario:
             self.phase_second_setup,
             self.phase_commands,
             self.phase_token_injection,
+            self.phase_token_lifetime,
             self.phase_uninstall,
         )
         try:

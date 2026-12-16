@@ -10,8 +10,10 @@ library contacts Microsoft Entra ID.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sys
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -25,9 +27,10 @@ from stand_ins import (
     RecordingUpstream,
     StandInIdP,
     token_injection_checks,
+    token_lifetime_checks,
 )
 
-from entragate.auth import EntraTokenProvider
+from entragate.auth import AuthenticationError, EntraTokenProvider
 from entragate.config import AzureADConfig, GatewayConfig, ProxyConfig, ServerConfig
 from entragate.proxy import EntraGateApp, bind_exclusive_loopback_socket
 from entragate.win_peer_auth import WindowsPeerVerifier
@@ -83,18 +86,9 @@ def test_device_code_sign_in_against_a_configured_authority_then_silent_and_forc
     assert all(r.startswith(("GET /adfs/", "POST /adfs/")) for r in idp.requests)
 
 
-def test_signed_in_requests_streams_and_401_replay_through_the_proxy(tmp_path, idp):
-    """What the CI job checks against the installed proxy, here against an in-process one.
-
-    The proxy starts while nobody is signed in; the sign-in then happens in another
-    provider (as `entragate login` does in its own process).
-    """
-    upstream = RecordingUpstream(events=4, ack_timeout=10)
-    config = ProxyConfig(
-        azure_ad=_config(tmp_path, idp),
-        gateway=GatewayConfig(upstream_base_url=upstream.base, trust_env_proxy=False),
-        server=ServerConfig(publish_hkcu_env=False),
-    )
+@contextlib.contextmanager
+def _running_proxy(config: ProxyConfig) -> Iterator[int]:
+    """An in-process proxy on a loopback port that starts while nobody is signed in."""
     proxy_app = EntraGateApp(
         config, EntraTokenProvider(config.azure_ad), WindowsPeerVerifier(), url_secret=URL_SECRET
     )
@@ -108,14 +102,67 @@ def test_signed_in_requests_streams_and_401_replay_through_the_proxy(tmp_path, i
     thread = threading.Thread(target=loop.run_forever, daemon=True)
     thread.start()
     try:
-        EntraTokenProvider(config.azure_ad, on_device_code_message=lambda _m: None).login_interactive_sync()
-        results = token_injection_checks(port, URL_SECRET, idp, upstream)
+        yield port
     finally:
         asyncio.run_coroutine_threadsafe(runner.cleanup(), loop).result(30)
         loop.call_soon_threadsafe(loop.stop)
         thread.join(10)
         loop.close()
+
+
+def _proxy_config(tmp_path, idp: StandInIdP, upstream: RecordingUpstream) -> ProxyConfig:
+    return ProxyConfig(
+        azure_ad=_config(tmp_path, idp),
+        gateway=GatewayConfig(upstream_base_url=upstream.base, trust_env_proxy=False),
+        server=ServerConfig(publish_hkcu_env=False),
+    )
+
+
+def test_signed_in_requests_streams_and_401_replay_through_the_proxy(tmp_path, idp):
+    """What the CI job checks against the installed proxy, here against an in-process one.
+
+    The proxy starts while nobody is signed in; the sign-in then happens in another
+    provider (as `entragate login` does in its own process).
+    """
+    upstream = RecordingUpstream(events=4, ack_timeout=10)
+    config = _proxy_config(tmp_path, idp, upstream)
+    try:
+        with _running_proxy(config) as port:
+            EntraTokenProvider(config.azure_ad, on_device_code_message=lambda _m: None).login_interactive_sync()
+            results = token_injection_checks(port, URL_SECRET, idp, upstream)
+    finally:
         upstream.close()
     failed = [what for ok, what in results if not ok]
     assert not failed
     assert len(results) >= 15
+
+
+def test_token_expiry_refresh_refused_refresh_token_and_sign_in_again_through_the_proxy(tmp_path, idp):
+    """An expired token is refreshed without user interaction; a refused refresh token gives
+    401 entra_auth_error (no hang, no sign-in started by the proxy); `entragate login` in
+    another process restores service without restarting the proxy. The CI job runs the same
+    checks against the installed proxy."""
+    upstream = RecordingUpstream(events=1, ack_timeout=10)
+    config = _proxy_config(tmp_path, idp, upstream)
+
+    def sign_in(force: bool) -> bool:
+        # A new provider each time, as `entragate login` runs in its own process.
+        login = EntraTokenProvider(config.azure_ad, on_device_code_message=lambda _m: None)
+        try:
+            return login.login_interactive_sync(force_prompt=force).authenticated
+        except AuthenticationError:
+            return False
+
+    notes: list[str] = []
+    try:
+        with _running_proxy(config) as port:
+            assert sign_in(False)
+            results = token_lifetime_checks(
+                port, URL_SECRET, idp, upstream, sign_in, api_key="lifetime-test-key", valid_seconds=6, notes=notes
+            )
+    finally:
+        upstream.close()
+    print("\n".join(notes))  # what the proxy did that is observed, not asserted
+    failed = [what for ok, what in results if not ok]
+    assert not failed
+    assert len(results) >= 18
