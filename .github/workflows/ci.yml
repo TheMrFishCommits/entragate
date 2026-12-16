@@ -30,7 +30,7 @@ jobs:
           pip install -e ".[dev,scan]"
 
       - name: Ruff lint & security checks
-        run: ruff check src tests
+        run: ruff check src tests scripts
 
       - name: Bandit SAST scan
         run: bandit -r src
@@ -64,3 +64,41 @@ jobs:
             if ($errors.Count) { $failed = $true; Write-Output "$($_.Name): $errors" } else { Write-Output "$($_.Name): OK" }
           }
           if ($failed) { exit 1 }
+
+  # Runs the real Setup and Uninstall of a built package. This edits the user PATH, the user
+  # environment and the logon autostart of the account it runs as, so it belongs on a
+  # disposable runner only (the script refuses to run anywhere else).
+  package-setup-e2e:
+    name: Package Setup and Uninstall, end to end
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build the package with scripts/build-package.ps1
+        shell: powershell
+        run: |
+          python -m venv .venv
+          powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\build-package.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Setup, second Setup, control commands and Uninstall from the built package
+        shell: powershell
+        env:
+          ENTRAGATE_E2E_DISPOSABLE_MACHINE: "1"
+        run: |
+          python scripts\e2e\package_setup_e2e.py --zip dist\entragate-windows-x64.zip --artifacts "$env:RUNNER_TEMP\entragate-e2e"
+          exit $LASTEXITCODE
+
+      - name: Upload the transcript and proxy logs (URL secret redacted)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-setup-e2e-logs
+          path: ${{ runner.temp }}/entragate-e2e
+          if-no-files-found: ignore
