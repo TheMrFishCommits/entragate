@@ -131,15 +131,15 @@ class UpgradeScenario:
         )
         return {int(str(p["ProcessId"])) for p in procs}
 
-    def expand(self, zip_path: Path, target: Path) -> bool:
+    def expand(self, label: str, zip_path: Path, target: Path) -> bool:
         sha_file = Path(str(zip_path) + ".sha256")
         recorded = sha_file.read_text(encoding="ascii").split() if sha_file.is_file() else []
         actual = hashlib.sha256(zip_path.read_bytes()).hexdigest()
         self.report.check(
-            len(recorded) == 2 and recorded[0].lower() == actual, f"{zip_path.parent.name}: the zip matches its .sha256"
+            len(recorded) == 2 and recorded[0].lower() == actual, f"{label} package: the zip matches its .sha256"
         )
         code, _out = self.run_logged(
-            f"Expand-Archive {zip_path.parent.name}",
+            f"Expand-Archive {label} package",
             ["powershell.exe", "-NoProfile", "-Command", f"Expand-Archive -LiteralPath '{zip_path}' -DestinationPath '{target}'"],
         )
         return code == 0
@@ -163,7 +163,7 @@ class UpgradeScenario:
         r = self.report
         r.section(f"1. Setup of the older release {self.old_version}")
         r.check(not self.install_root.exists(), "nothing is installed yet")
-        if not (self.expand(self.old_zip, self.old_pkg) and self.expand(self.new_zip, self.new_pkg)):
+        if not (self.expand(self.old_version, self.old_zip, self.old_pkg) and self.expand(self.version, self.new_zip, self.new_pkg)):
             r.check(False, "both packages unpack")
             return None
         (self.old_pkg / "config.toml").write_text(self.config_text("config of the older package"), encoding="utf-8")
@@ -178,6 +178,8 @@ class UpgradeScenario:
             winreg.CreateKey(winreg.HKEY_CURRENT_USER, RUN_KEY).Close()
             self.created_run_key = True
             r.log("    note: created the empty HKCU Run key first, as every interactively used account has it")
+        if not self.created_run_key:
+            r.log("    the account already has an HKCU Run key (needed by 0.3.0)")
 
         code, out = self.setup(self.old_pkg, f"Setup {self.old_version}")
         r.check(code == 0 and "Done!" in out, f"Setup of {self.old_version} exits with code 0 and Done! (got {code})")

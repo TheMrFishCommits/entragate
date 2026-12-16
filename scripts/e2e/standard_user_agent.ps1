@@ -82,7 +82,11 @@ function Get-StatusJson {
     param([string]$Name)
     if (-not (Test-Path -LiteralPath $Cli)) { return $null }
     $code = Invoke-Redirected "`"$Cli`" status --json" $env:SystemRoot "$Name.stdout.txt" "$Name.stderr.txt"
-    $text = Get-Content -LiteralPath (Join-Path $Out "$Name.stdout.txt") -Raw -ErrorAction SilentlyContinue
+    # ReadAllText, not Get-Content: Windows PowerShell attaches provider properties to what
+    # Get-Content returns, and ConvertTo-Json would then write an object instead of the text.
+    $text = $null
+    $file = Join-Path $Out "$Name.stdout.txt"
+    if (Test-Path -LiteralPath $file) { $text = [System.IO.File]::ReadAllText($file) }
     return [ordered]@{ exit_code = $code; text = $text }
 }
 
@@ -121,6 +125,7 @@ function Save-State {
         entragate_url = (Get-RawValue 'Environment' 'ENTRAGATE_URL')
         path_refresh = (Get-RawValue 'Environment' 'ENTRAGATE_PATH_REFRESH')
         run = (Get-RawValue 'Software\Microsoft\Windows\CurrentVersion\Run' 'EntraGate')
+        run_key_exists = (Test-Path -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run')
         status = (Get-StatusJson "status-$Name")
         health = (Get-OwnHealth)
     }

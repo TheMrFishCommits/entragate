@@ -36,6 +36,11 @@ login_timeout_seconds = 180
 # Optional: pre-fill the user's UPN/email on the Microsoft login screen
 # login_hint = "user@contoso.com"
 
+# Optional: the sign-in authority. Default: https://login.microsoftonline.com/<tenant_id>.
+# Set it for a national cloud (e.g. https://login.microsoftonline.us/<tenant_id>) or AD FS
+# (https://<adfs-host>/adfs).
+# authority = "https://login.microsoftonline.com/00000000-0000-0000-0000-000000000000"
+
 
 [gateway]
 # Your Azure AI Gateway runtime endpoint URL:

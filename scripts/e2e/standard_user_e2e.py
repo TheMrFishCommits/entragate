@@ -413,9 +413,14 @@ class StandardUserScenario:
         r.check(
             run_value.get("value") == subprocess.list2cmdline([str(bin_dir / "entragate-bg.exe"), "serve"])
             and run_value.get("kind") == "String",
-            "HKCU\\...\\Run\\EntraGate of the user starts its own entragate-bg.exe (the key did not exist before)",
+            "HKCU\\...\\Run\\EntraGate of the user starts its own entragate-bg.exe",
         )
         r.check((before.get("run") or {}).get("value") is None, "there was no autostart entry before Setup")
+        r.log(
+            "    the account's HKCU Run key "
+            + ("existed" if before.get("run_key_exists") else "did not exist")
+            + " before Setup"
+        )
         url = (after.get("entragate_url") or {})
         match = URL_RE.match(str(url.get("value") or ""))
         r.check(bool(match) and url.get("kind") == "String", "ENTRAGATE_URL is published as a REG_SZ in the user's HKCU")
@@ -536,7 +541,7 @@ class StandardUserScenario:
     def cleanup(self) -> None:
         r = self.report
         r.section("Cleanup (task, account, profile, shared folder)")
-        code, _out = powershell(
+        code, out = powershell(
             f"Unregister-ScheduledTask -TaskName '{self.task}' -Confirm:$false -ErrorAction SilentlyContinue; "
             f"Remove-LocalUser -Name '{self.name}' -ErrorAction SilentlyContinue; "
             + (
@@ -547,7 +552,9 @@ class StandardUserScenario:
             ),
             timeout=300,
         )
-        r.log(f"    cleanup exit code {code}")
+        r.log(f"    cleanup exit code {code} (best effort; the runner is discarded anyway)")
+        for line in out.splitlines()[:20]:
+            r.log("    | " + line)
         # The out folder holds the user's URL secret in the state files: remove it.
         shutil.rmtree(self.root, ignore_errors=True)
 

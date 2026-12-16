@@ -470,6 +470,11 @@ class Scenario:
         r.section("2a. Prepare: config in the package folder, seeded user PATH")
         r.check(not self.install_root.exists(), "nothing is installed yet (%LOCALAPPDATA%\\entragate absent)")
         r.check(reg_read(RUN_KEY, RUN_VALUE)[0] is None, "no autostart entry yet")
+        try:
+            winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY).Close()
+            r.log("    the runner account has an HKCU Run key")
+        except FileNotFoundError:
+            r.log("    the runner account has no HKCU Run key yet")
         r.check(reg_read(ENV_KEY, "ENTRAGATE_URL")[0] is None, "ENTRAGATE_URL is not set yet")
 
         # A pre-configured package (config.toml next to Setup.cmd), with made-up IDs and the

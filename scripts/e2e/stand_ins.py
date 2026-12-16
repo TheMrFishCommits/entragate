@@ -510,7 +510,7 @@ def token_injection_checks(
     seen = last("/openai/v1/chat/completions")
     h = seen["headers"]
     check(status == 200, f"a signed-in request is forwarded and answered 200 (got {status})")
-    check(h.get("authorization") == bearer, "the upstream received Authorization: Bearer <the issued token>")
+    check(h.get("authorization") == bearer, "the upstream's Authorization header is the issued access token (Bearer scheme)")
     check(
         h.get("api-key") == harness_key and h.get("ocp-apim-subscription-key") == harness_key,
         "the harness's bearer API key was moved to api-key and Ocp-Apim-Subscription-Key",

@@ -16,6 +16,12 @@ Found by building the package and running the built executable.
   a traceback. Error text, including the description Entra ID sends, is cut to one bounded
   line; a sign-in or device-code answer without a token is never quoted whole; and the hint
   about a proxy or sign-in page is given only for failures it can explain.
+- A running proxy did not notice a sign-in made with `entragate login` or `Sign-In.cmd`
+  (which sign in in their own process and save the token cache): it kept answering
+  `401 entra_auth_error` until it was restarted, although the user guide says to run
+  `Sign-In.cmd` for exactly that error. It also kept using an account after
+  `entragate logout`. The proxy now reads the token cache again when the file has changed
+  since it last read or wrote it, before it answers a request or a status check.
 - When nobody is signed in, a request is answered from the local token cache alone
   (`401 entra_auth_error`); Entra ID is no longer contacted first.
 - `entragate install-autostart` (and therefore Setup) failed with "The system cannot find the
@@ -29,7 +35,12 @@ Found by building the package and running the built executable.
   into closes when it is done.
 
 ### Tests
-- The suite collects 185 tests: 184 pass and 1 is skipped when the tests are not run elevated.
+- The suite collects 190 tests: 189 pass and 1 is skipped when the tests are not run elevated.
+- New tests sign in with the real sign-in library (device code) against a stand-in identity
+  provider on loopback (`tests/test_device_code_sign_in.py`), and send requests through an
+  in-process proxy that was started before the sign-in: token injection, API key remapping,
+  Server-Sent Events passed on one at a time, and one refresh and replay after an upstream
+  `401`.
 - The Windows package was built from the lock file and the built executables were exercised in
   isolation (start, status, gates, limits, rotate, restart, stop, port-in-use cases). Sign-in,
   token injection and the Setup script were not part of that run.
@@ -43,9 +54,26 @@ Found by building the package and running the built executable.
   variables, `entragate status`, the health endpoint, the refusals for a missing secret, a bad
   `Host` and a web-page `Origin`, the `401` answers without an API key and without sign-in,
   and that Uninstall leaves nothing behind. It uses made-up IDs and a stand-in upstream on
-  loopback. It does not run `Setup.cmd` itself (which always attempts sign-in), any sign-in,
-  a real logon, or a standard (non-administrator) account; `docs/EDGE_CASES.md` section 1.9
-  has the full list. Both fixes above were found by this job.
+  loopback. It does not run `Setup.cmd` itself (which always attempts sign-in) or a real
+  logon; `docs/EDGE_CASES.md` section 1.9 has the full list of what the CI jobs do not
+  cover. The autostart and Uninstall fixes above were found by this job.
+- `package-setup-e2e` also signs in with the installed `Sign-In.cmd` against a stand-in
+  identity provider (device code; an AD FS-shaped `azure_ad.authority` on loopback whose
+  certificate comes from a certificate authority made for the run and trusted only through
+  `REQUESTS_CA_BUNDLE`), then checks through the installed proxy: the issued token in
+  `Authorization`, the harness's API key moved to the gateway's key headers, events of a
+  stream passed on one at a time, one refresh and replay after an upstream `401`, and that
+  Uninstall removes the real token cache. The fix for a sign-in made while the proxy runs
+  was found while writing these checks.
+- New CI job `package-standard-user-e2e`: a throwaway local account that is a member of
+  Users only runs `install-user.ps1 -SkipLogin` and later `uninstall-user.ps1` through a
+  scheduled task with its own profile. Checks the account's own `HKCU` and
+  `%LOCALAPPDATA%`, that the proxy runs under its SID, and that the runner's administrator
+  account is refused at the peer-SID gate even with the right URL secret.
+- New CI job `package-upgrade-e2e`: builds 0.3.0 from its release commit, installs it, and
+  installs this version over the running 0.3.0 proxy: one proxy, the new version, the same
+  port and URL secret, the config kept, the `Path` entry once.
+- The package is built once per run (`build-package`) and shared by the three jobs.
 
 ## 0.3.0
 
