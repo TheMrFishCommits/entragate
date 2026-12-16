@@ -155,6 +155,7 @@ class MultiSessionScenario:
         self.audit_since = utc_now()
         self.machine_ca_set = False
         self.listening_before = 0
+        self.console_disconnected = False
 
     # -- helpers ---------------------------------------------------------------
 
@@ -460,13 +461,40 @@ class MultiSessionScenario:
         _code, out = powershell(real_logon.SESSION_LIMITS_SCRIPT, timeout=180)
         for line in out.splitlines():
             r.log("    | " + line)
-        for user in self.users:
-            user.session = self._connect(user)
-            if user.session is None:
-                raise RuntimeError(f"no session for {user.label}")
-            r.check(True, f"{user.label}: Active session {user.session.session_id} ({user.session.station}) for {user.name} via mstsc /v:{user.host}")
-        sessions = {s.user.lower(): s for s in real_logon.wts_sessions() if s.user}
         a, b = self.users
+        a.session = self._connect(a)
+        if a.session is None:
+            raise RuntimeError(f"no session for {a.label}")
+        r.check(True, f"{a.label}: Active session {a.session.session_id} ({a.session.station}) for {a.name} via mstsc /v:{a.host}")
+        r.log(f"  {b.label}, attempt 1: while the runner's own console session is signed in")
+        b.session = self._connect(b, final=False)
+        if b.session is None:
+            # Seen on hosted runners: the server shows B "Select a user to disconnect so that
+            # you can sign in. There are too many users signed in", offering only A; the prompt
+            # times out after 30 s and the connection ends. The runner's console session counts
+            # as one of the two sessions. Disconnecting it (its programs keep running, this
+            # driver among them) frees that place.
+            self._stop_clients(b)
+            wait_until(lambda: not real_logon.sessions_of(b.name), 60, 2)
+            r.log(f"    no session for {b.label}; sessions: {self._sessions_line()}")
+            own = real_logon.own_session_id()
+            r.log(f"  {b.label}, attempt 2: after disconnecting the runner's own console session {own}")
+            try:
+                real_logon.disconnect_session(own)
+                self.console_disconnected = True
+            except OSError as exc:
+                r.log(f"    disconnecting session {own} failed: {exc}")
+            time.sleep(5)
+            r.log(f"    sessions now: {self._sessions_line()}")
+            r.check(
+                [s.state for s in real_logon.sessions_of(a.name)] == ["Active"],
+                f"{a.label}'s session is still Active after the runner's console was disconnected",
+            )
+            b.session = self._connect(b)
+        if b.session is None:
+            raise RuntimeError(f"no session for {b.label}")
+        r.check(True, f"{b.label}: Active session {b.session.session_id} ({b.session.station}) for {b.name} via mstsc /v:{b.host}")
+        sessions = {s.user.lower(): s for s in real_logon.wts_sessions() if s.user}
         both = [sessions.get(u.name.lower()) for u in self.users]
         r.log(f"    sessions now: {self._sessions_line()}")
         r.check(
@@ -477,8 +505,11 @@ class MultiSessionScenario:
         )
         self._screenshot("multi-session-both-logged-on.png")
 
-    def _connect(self, user: User) -> real_logon.Session | None:
-        """Start mstsc for the account and wait for its Active session."""
+    def _connect(self, user: User, *, final: bool = True) -> real_logon.Session | None:
+        """Start mstsc for the account and wait for its Active session.
+
+        ``final``: a failure is a failed check, with diagnostics; otherwise it is only logged.
+        """
         r = self.report
         real_logon.write_default_rdp(f"{self.computer}\\{user.name}", credssp=True, host=user.host)
         client = real_logon.start_client(user.host)
@@ -502,6 +533,8 @@ class MultiSessionScenario:
         for line in texts:
             r.log("    " + line)
         r.log(f"    mstsc {'is still running' if client.poll() is None else f'exited with code {client.poll()}'}")
+        if not final:
+            return None
         self._screenshot(f"multi-session-{user.label}-no-session.png")
         self._diagnostics(5)
         _code, out = powershell(real_logon.SESSION_EVENTS_SCRIPT, {"EG_MINUTES": "5"}, timeout=180)
@@ -875,6 +908,7 @@ class MultiSessionScenario:
             self.upstream.close()
             r.section("Result")
             r.log(f"{r.passed} checks passed, {len(r.failures)} failed")
+            r.log(f"the runner's own console session was disconnected to make room for the second user: {self.console_disconnected}")
             groups = {
                 "A, two users logged on at the same time": ("phase_logons", "phase_proxies", "phase_in_session", "phase_sign_in"),
                 "B, disconnect and reconnect": ("phase_disconnect", "phase_reconnect"),
