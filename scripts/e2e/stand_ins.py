@@ -756,8 +756,9 @@ def token_lifetime_checks(
     )
     check(elapsed < 20, f"that answer came at once, without waiting for a sign-in ({elapsed:.1f} s)")
     check(
-        "entragate login" in str(err.get("message", "")),
-        "the error message tells the user to run `entragate login`",
+        "entragate login" in str(err.get("message", ""))
+        and "expired or was revoked" in str(err.get("message", "")),
+        "the error message says the sign-in expired or was revoked and to run `entragate login`",
     )
     check(idp.refused_refreshes > refused, "the proxy did try the refresh token, and the stand-in refused it (invalid_grant)")
     check(

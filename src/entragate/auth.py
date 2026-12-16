@@ -334,6 +334,13 @@ class EntraTokenProvider:
                     return token
 
                 if not self.config.auto_interactive_login:
+                    if self._select_cached_account_offline() is not None:
+                        # Signed in, but the session can no longer be renewed (the refresh
+                        # token was refused: expired, revoked, or a password change).
+                        raise AuthenticationError(
+                            "The Microsoft Entra ID sign-in has expired or was revoked. "
+                            "Run `entragate login` to sign in again."
+                        )
                     raise AuthenticationError(
                         "No cached Microsoft Entra ID session. Run `entragate login` first."
                     )

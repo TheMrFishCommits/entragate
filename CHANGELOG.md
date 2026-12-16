@@ -22,6 +22,9 @@ Found by building the package and running the built executable.
   `Sign-In.cmd` for exactly that error. It also kept using an account after
   `entragate logout`. The proxy now reads the token cache again when the file has changed
   since it last read or wrote it, before it answers a request or a status check.
+- When a sign-in can no longer be renewed (the refresh token was refused: expired, revoked or
+  after a password change), the `401 entra_auth_error` now says the sign-in expired or was
+  revoked, instead of claiming there was no cached session.
 - When nobody is signed in, a request is answered from the local token cache alone
   (`401 entra_auth_error`); Entra ID is no longer contacted first.
 - `entragate install-autostart` (and therefore Setup) failed with "The system cannot find the
