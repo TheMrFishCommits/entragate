@@ -541,20 +541,21 @@ class StandardUserScenario:
     def cleanup(self) -> None:
         r = self.report
         r.section("Cleanup (task, account, profile, shared folder)")
-        code, out = powershell(
-            f"Unregister-ScheduledTask -TaskName '{self.task}' -Confirm:$false -ErrorAction SilentlyContinue; "
-            f"Remove-LocalUser -Name '{self.name}' -ErrorAction SilentlyContinue; "
-            + (
-                f"Get-CimInstance Win32_UserProfile | Where-Object {{ $_.SID -eq '{self.sid}' }} | "
-                "Remove-CimInstance -ErrorAction SilentlyContinue"
-                if self.sid
-                else ""
-            ),
-            timeout=300,
-        )
-        r.log(f"    cleanup exit code {code} (best effort; the runner is discarded anyway)")
-        for line in out.splitlines()[:20]:
-            r.log("    | " + line)
+        steps = [
+            ("scheduled task", f"Unregister-ScheduledTask -TaskName '{self.task}' -Confirm:$false"),
+            ("account", f"Remove-LocalUser -Name '{self.name}'"),
+        ]
+        if self.sid:
+            steps.append(
+                (
+                    "profile",
+                    f"Get-CimInstance Win32_UserProfile | Where-Object {{ $_.SID -eq '{self.sid}' }} | Remove-CimInstance",
+                )
+            )
+        for what, command in steps:
+            code, out = powershell(f"$ErrorActionPreference = 'Stop'; {command}", timeout=300)
+            detail = "" if code == 0 else ": " + " ".join(out.split())[:200]
+            r.log(f"    remove the {what}: {'done' if code == 0 else 'failed (best effort; the runner is discarded)'}{detail}")
         # The out folder holds the user's URL secret in the state files: remove it.
         shutil.rmtree(self.root, ignore_errors=True)
 
